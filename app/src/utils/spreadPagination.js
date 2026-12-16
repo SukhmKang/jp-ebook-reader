@@ -10,7 +10,7 @@ export function normalizeSpreadStart(pageIndex) {
 export function nextPageIndex(pageIndex, totalPages, landscape) {
   const lastPage = Math.max(0, totalPages - 1)
   if (!landscape) return Math.min(lastPage, pageIndex + 1)
-  return Math.min(lastPage, pageIndex + 2)
+  return Math.min(normalizeSpreadStart(lastPage), pageIndex + 2)
 }
 
 export function previousPageIndex(pageIndex, landscape) {

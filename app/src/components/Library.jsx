@@ -1,23 +1,37 @@
-import { useRef, useState } from 'react'
-import { useBookList } from '../hooks/useBook'
-import { saveBook, saveOcr, deleteBook, getPage } from '../db'
+import { useEffect, useRef, useState } from 'react'
+import { forgetPdf, importBook, useBookList } from '../hooks/useBook'
+import { useDict } from '../hooks/useDict'
+import { deleteBook, getPage } from '../db'
 import { fetchOcrJson } from '../utils/r2'
 
+// Begin downloading on import so a reader can go offline before the first tap.
+function DictionaryStatus() {
+  const { cached, ready, error, retry } = useDict()
+  return (
+    <p role="status" className="mb-4 text-xs" style={{ color: 'var(--paper-dim)' }}>
+      {error ? (
+        <>{error} <button className="underline" onClick={retry}>Retry</button></>
+      ) : cached ? 'Dictionary saved for offline use.'
+        : ready ? 'Dictionary available for this session. Free storage to save it offline.'
+          : 'Preparing dictionary for offline use…'}
+    </p>
+  )
+}
 
 export default function Library({ onOpenBook }) {
-  const { books, loading, reload } = useBookList()
+  const { books, loading, reload, error: libraryError } = useBookList()
   const [importing, setImporting] = useState(false)
   const [progress, setProgress] = useState(0)
   const [error, setError] = useState(null)
   const [covers, setCovers] = useState({})
   const fileInputRef = useRef(null)
 
-  // Cover is stored as a single page thumbnail during import
-  async function getCover(book) {
-    if (covers[book.id]) return
-    const img = await getPage(book.id, 0)
-    if (img) setCovers((c) => ({ ...c, [book.id]: img }))
-  }
+  useEffect(() => {
+    let cancelled = false
+    Promise.all(books.map(async ({ id }) => [id, await getPage(id, 0).catch(() => null)]))
+      .then((entries) => { if (!cancelled) setCovers(Object.fromEntries(entries)) })
+    return () => { cancelled = true }
+  }, [books])
 
   async function handleImport(e) {
     const file = e.target.files?.[0]
@@ -29,23 +43,26 @@ export default function Library({ onOpenBook }) {
     try {
       const filename = file.name.replace(/\.pdf$/i, '')
 
-      // Fetch OCR JSON from R2 — no PDF loading during import
+      // Only the filename leaves the device. Store the PDF alongside its OCR.
       const ocrJson = await fetchOcrJson(filename)
       setProgress(0.7)
 
-      // Save book metadata and OCR only (cover is cached after first read)
-      await saveBook({
+      if (!ocrJson.pages.length) throw new Error('The OCR file contains no pages.')
+      const stored = await importBook({
         id: filename,
         title: filename.replace(/_/g, ' '),
         pageCount: ocrJson.pages.length,
         storedAs: 'pdf',
         importedAt: Date.now(),
         senseReranker: ocrJson.senseReranker,
-      })
-      await saveOcr(filename, ocrJson.pages)
+        ocrRevision: ocrJson.ocrRevision,
+        ocrModifiedAt: ocrJson.ocrModifiedAt,
+        ocrCheckedAt: Date.now(),
+      }, ocrJson.pages, file, books.some((book) => book.id === filename))
+      if (!stored) setError('OCR saved. Keep the PDF in Files to reopen this book after a reload.')
       setProgress(1)
 
-      await reload()
+      reload()
     } catch (err) {
       setError(err.message)
     } finally {
@@ -57,8 +74,13 @@ export default function Library({ onOpenBook }) {
 
   async function handleDelete(book) {
     if (!confirm(`Delete "${book.title}"?`)) return
-    await deleteBook(book.id)
-    await reload()
+    try {
+      await deleteBook(book.id)
+      forgetPdf(book.id)
+      reload()
+    } catch (err) {
+      setError(err.message)
+    }
   }
 
   return (
@@ -81,7 +103,7 @@ export default function Library({ onOpenBook }) {
               borderColor: 'var(--ink-line)',
               color: 'var(--paper)',
             }}
-            disabled={importing}
+            disabled={importing || loading || !!libraryError}
             onClick={() => fileInputRef.current?.click()}
           >
             {importing ? '読込中…' : '＋ 本を追加'}
@@ -120,7 +142,12 @@ export default function Library({ onOpenBook }) {
           </div>
         )}
 
-        {loading ? (
+        {books.length > 0 && <DictionaryStatus />}
+        {libraryError ? (
+          <p style={{ color: 'var(--vermillion)' }}>
+            {libraryError} <button className="underline" onClick={reload}>Retry</button>
+          </p>
+        ) : loading ? (
           <p style={{ color: 'var(--paper-faint)' }}>読み込み中…</p>
         ) : books.length === 0 ? (
           <div className="flex flex-col items-center justify-center text-center py-24 gap-2">
@@ -134,7 +161,6 @@ export default function Library({ onOpenBook }) {
         ) : (
           <div className="grid grid-cols-2 gap-x-5 gap-y-7 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
             {books.map((book) => {
-              getCover(book)
               return (
                 <div
                   key={book.id}

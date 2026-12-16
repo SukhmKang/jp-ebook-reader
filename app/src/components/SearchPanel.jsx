@@ -1,43 +1,27 @@
-import { useEffect, useRef, useState } from 'react'
-import { getOcr } from '../db'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
-export default function SearchPanel({ bookId, onJumpTo, onClose }) {
+export default function SearchPanel({ pages, onJumpTo, onClose }) {
   const [query, setQuery] = useState('')
-  const [results, setResults] = useState([])
-  const [searching, setSearching] = useState(false)
   const inputRef = useRef(null)
-  const ocrRef = useRef(null)
-
-  useEffect(() => {
-    inputRef.current?.focus()
-    // Load OCR once
-    getOcr(bookId).then((pages) => { ocrRef.current = pages })
-  }, [bookId])
-
-  function handleSearch(q) {
-    setQuery(q)
-    if (!q.trim() || !ocrRef.current) {
-      setResults([])
-      return
-    }
-    setSearching(true)
-    const lower = q.toLowerCase()
+  const term = query.trim()
+  const results = useMemo(() => {
+    if (!term || !pages) return []
     const matches = []
-    for (let i = 0; i < ocrRef.current.length; i++) {
-      const page = ocrRef.current[i]
-      if (!page?.full_text) continue
-      const idx = page.full_text.indexOf(q)
+    for (const [pageIndex, page] of pages.entries()) {
+      // Vision inserts layout whitespace in full_text, including mid-word.
+      const text = page?.full_text?.replace(/\s+/g, '') ?? ''
+      const needle = term.replace(/\s+/g, '')
+      const idx = text.indexOf(needle)
       if (idx === -1) continue
-      // Grab a snippet around the match
       const start = Math.max(0, idx - 20)
-      const end = Math.min(page.full_text.length, idx + q.length + 40)
-      const snippet = page.full_text.slice(start, end).replace(/\n/g, ' ')
-      matches.push({ pageIndex: i, snippet, matchStart: idx - start })
-      if (matches.length >= 50) break
+      const snippet = text.slice(start, idx + needle.length + 40)
+      matches.push({ pageIndex, snippet, matchStart: idx - start, length: needle.length })
     }
-    setResults(matches)
-    setSearching(false)
-  }
+    return matches
+  }, [term, pages])
+  const searching = !pages
+
+  useEffect(() => { inputRef.current?.focus() }, [])
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col" style={{ background: 'rgba(21,18,15,0.92)' }} onClick={onClose}>
@@ -50,8 +34,9 @@ export default function SearchPanel({ bookId, onJumpTo, onClose }) {
           ref={inputRef}
           type="text"
           value={query}
-          onChange={(e) => handleSearch(e.target.value)}
+          onChange={(e) => setQuery(e.target.value)}
           placeholder="Search in book..."
+          onKeyDown={e => { if (e.key === 'Escape') onClose() }}
           className="flex-1 rounded-sm px-4 py-2 text-sm outline-none focus:ring-1 placeholder:opacity-60"
           style={{ background: 'var(--ink)', color: 'var(--paper)', borderColor: 'var(--vermillion)' }}
         />
@@ -63,7 +48,7 @@ export default function SearchPanel({ bookId, onJumpTo, onClose }) {
         onClick={(e) => e.stopPropagation()}
       >
         {searching && <p className="text-sm p-4" style={{ color: 'var(--paper-faint)' }}>Searching...</p>}
-        {!searching && query && results.length === 0 && (
+        {!searching && term && results.length === 0 && (
           <p className="text-sm p-4" style={{ color: 'var(--paper-faint)' }}>No results found.</p>
         )}
         {results.map((r, i) => (
@@ -77,9 +62,9 @@ export default function SearchPanel({ bookId, onJumpTo, onClose }) {
             <span className="text-sm leading-relaxed" style={{ color: 'var(--paper-dim)' }}>
               {r.snippet.slice(0, r.matchStart)}
               <mark className="rounded px-0.5" style={{ background: 'var(--vermillion)', color: 'var(--paper)' }}>
-                {r.snippet.slice(r.matchStart, r.matchStart + query.length)}
+                {r.snippet.slice(r.matchStart, r.matchStart + r.length)}
               </mark>
-              {r.snippet.slice(r.matchStart + query.length)}
+              {r.snippet.slice(r.matchStart + r.length)}
             </span>
           </button>
         ))}

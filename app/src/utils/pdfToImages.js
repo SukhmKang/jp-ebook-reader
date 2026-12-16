@@ -6,8 +6,9 @@ pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   import.meta.url
 ).href
 
-export async function loadPdfDoc(blob) {
-  const buffer = await blob.arrayBuffer()
+export async function loadPdfDoc(source) {
+  // WebKit can reject a large Blob even when its stored bytes are readable.
+  const buffer = source instanceof ArrayBuffer ? source : await source.arrayBuffer()
   return pdfjsLib.getDocument({ data: buffer }).promise
 }
 

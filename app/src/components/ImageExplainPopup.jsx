@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { explainImageInJapanese } from '../utils/openai'
@@ -11,12 +11,13 @@ export default function ImageExplainPopup({ imageData, storyContext, onClose }) 
   const requestIdRef = useRef(0)
   const overlayRef = useRef(null)
 
-  async function explain(prompt = '') {
+  const explain = useCallback(async (prompt = '') => {
     const requestId = ++requestIdRef.current
     setExplanation('')
     setError(null)
     setExplaining(true)
     try {
+      if (!navigator.onLine) throw new Error('Image explanations require a connection.')
       await explainImageInJapanese(
         imageData,
         (chunk) => {
@@ -30,12 +31,15 @@ export default function ImageExplainPopup({ imageData, storyContext, onClose }) 
     } finally {
       if (requestId === requestIdRef.current) setExplaining(false)
     }
-  }
+  }, [imageData, storyContext])
 
   useEffect(() => {
-    explain()
-    return () => { requestIdRef.current += 1 }
-  }, [imageData])
+    const timer = setTimeout(() => explain(), 0)
+    return () => {
+      clearTimeout(timer)
+      requestIdRef.current += 1
+    }
+  }, [explain])
 
   // Keep the sheet attached to the visible screen when iOS page zoom changes
   // the visual viewport. CSS position: fixed alone remains tied to the layout

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 
 // kuromoji is loaded as a global via public/kuromoji.js script tag
 let tokenizerSingleton = null
@@ -6,30 +6,29 @@ let buildPromise = null
 
 function getTokenizer() {
   if (tokenizerSingleton) return Promise.resolve(tokenizerSingleton)
-  if (buildPromise) return buildPromise
-  buildPromise = new Promise((resolve, reject) => {
+  buildPromise ??= new Promise((resolve, reject) => {
     window.kuromoji.builder({ dicPath: '/kuromoji' }).build((err, tokenizer) => {
       if (err) return reject(err)
       tokenizerSingleton = tokenizer
       resolve(tokenizer)
     })
-  })
+  }).finally(() => { buildPromise = null })
   return buildPromise
 }
 
 export function useKuromoji() {
-  const [ready, setReady] = useState(!!tokenizerSingleton)
-  const ref = useRef(tokenizerSingleton)
+  const [tokenizer, setTokenizer] = useState(() => tokenizerSingleton)
 
   useEffect(() => {
-    if (ref.current) return
-    getTokenizer().then((t) => {
-      ref.current = t
-      setReady(true)
+    if (tokenizer) return
+    let cancelled = false
+    getTokenizer().then((value) => {
+      if (!cancelled) setTokenizer(value)
     }).catch((err) => {
-      console.error('[kuromoji] failed to build tokenizer:', err)
+      console.warn('[kuromoji] continuing without tokenizer:', err)
     })
-  }, [])
+    return () => { cancelled = true }
+  }, [tokenizer])
 
-  return { tokenizer: ref.current, ready }
+  return { tokenizer, ready: !!tokenizer }
 }

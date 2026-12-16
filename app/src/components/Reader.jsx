@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useBookReader } from '../hooks/useBook'
 import { useOrientation } from '../hooks/useOrientation'
+import { useKuromoji } from '../hooks/useKuromoji'
 import PageSpread from './PageSpread'
 import DictPopup from './DictPopup'
 import SearchPanel from './SearchPanel'
@@ -11,13 +12,17 @@ import {
   previousPageIndex,
   spreadState,
 } from '../utils/spreadPagination'
+import { missingPage } from '../utils/ocrRepair'
 import { buildStoryContext } from '../utils/storyContext'
 
 function getProgress(bookId) {
-  try { return parseInt(localStorage.getItem(`progress:${bookId}`) || '0', 10) } catch { return 0 }
+  try {
+    const value = Number(localStorage.getItem(`progress:${bookId}`))
+    return Number.isSafeInteger(value) && value >= 0 ? value : 0
+  } catch { return 0 }
 }
 function saveProgress(bookId, page) {
-  try { localStorage.setItem(`progress:${bookId}`, page) } catch {}
+  try { localStorage.setItem(`progress:${bookId}`, page) } catch { /* storage unavailable */ }
 }
 
 export default function Reader({ book, onBack }) {
@@ -32,15 +37,23 @@ export default function Reader({ book, onBack }) {
   const pageInputRef = useRef(null)
   const pdfInputRef = useRef(null)
   const landscape = useOrientation()
+  useKuromoji() // Start loading tokenizer data before the first tap.
   const {
-    rightImage, leftImage, rightOcr, leftOcr, ocrPages,
-    pageCount: totalPages, needsPdf,
-  } = useBookReader(book, pageIndex, pdfFile)
+    rightImage, leftImage, rightOcr, leftOcr, ocrPages, repairPage,
+    pageCount: totalPages, needsPdf, pdfLoading, pdfError, pdfMismatch, warning,
+  } = useBookReader(book, pageIndex, pdfFile, landscape)
+  // Clamp restored progress against the actual PDF, including after a
+  // re-import. Landscape spreads always begin on a right-hand page.
+  const clamped = Math.min(pageIndex, Math.max(0, totalPages - 1))
+  const visible = landscape ? normalizeSpreadStart(clamped) : clamped
+  if (!needsPdf && visible !== pageIndex) setPageIndex(visible)
+
   const { singlePage, lastVisiblePage, canGoForward } = spreadState(
     pageIndex,
     totalPages,
     landscape,
   )
+  const missing = !needsPdf && !pdfMismatch ? missingPage(ocrPages, pageIndex, lastVisiblePage) : null
   const storyContext = useMemo(
     () => buildStoryContext(ocrPages, lastVisiblePage),
     [ocrPages, lastVisiblePage],
@@ -91,12 +104,6 @@ export default function Reader({ book, onBack }) {
     return () => window.removeEventListener('keydown', handleKey)
   }, [goBack, goForward, showSearch, editingPage, needsPdf])
 
-  // Keep landscape navigation on normalized right/left pairs (pages 1-2,
-  // 3-4, ...). PDFs with a lone cover include an inside-cover blank page.
-  useEffect(() => {
-    if (landscape) setPageIndex(normalizeSpreadStart)
-  }, [landscape])
-
   function handlePageClick() {
     setPageInput(String(pageIndex + 1))
     setEditingPage(true)
@@ -116,6 +123,7 @@ export default function Reader({ book, onBack }) {
   function handlePdfSelect(e) {
     const file = e.target.files?.[0]
     if (file) setPdfFile(file)
+    e.target.value = ''
   }
 
   return (
@@ -199,6 +207,23 @@ export default function Reader({ book, onBack }) {
           singlePage={singlePage}
         />
 
+        <input
+          ref={pdfInputRef}
+          type="file"
+          accept=".pdf"
+          className="hidden"
+          onChange={handlePdfSelect}
+        />
+        {(warning || pdfMismatch) && (
+          <p role="status" className="absolute inset-x-0 bottom-0 bg-black/80 text-center text-sm text-white">
+            {pdfMismatch ? (
+              <>PDF and OCR page counts differ. Lookups may be misaligned.{' '}
+                <button className="underline" onClick={() => pdfInputRef.current?.click()}>Select PDF</button>
+              </>
+            ) : warning}
+          </p>
+        )}
+
         {/* PDF select overlay */}
         {needsPdf && (
           <div
@@ -207,21 +232,16 @@ export default function Reader({ book, onBack }) {
           >
             <p className="text-sm font-display" style={{ color: 'var(--paper-dim)' }}>{book.title}</p>
             <p className="text-xs text-center px-8" style={{ color: 'var(--paper-faint)' }}>
-              Select the PDF file from your Files app to start reading.
+              {pdfLoading ? 'Opening PDF…' : pdfError ?? 'Select the PDF file from your Files app to start reading.'}
             </p>
-            <label
+            <button
+              hidden={pdfLoading}
+              onClick={() => pdfInputRef.current?.click()}
               className="px-6 py-3 rounded-sm border-2 text-sm font-display cursor-pointer transition-all hover:-translate-y-0.5"
               style={{ borderColor: 'var(--vermillion)', color: 'var(--vermillion)', letterSpacing: '0.1em' }}
             >
               Select PDF
-              <input
-                ref={pdfInputRef}
-                type="file"
-                accept=".pdf"
-                className="hidden"
-                onChange={handlePdfSelect}
-              />
-            </label>
+            </button>
           </div>
         )}
       </div>
@@ -239,6 +259,17 @@ export default function Reader({ book, onBack }) {
         >
           ←
         </button>
+        {missing != null && (
+          <label className="cursor-pointer text-xs text-[var(--paper-dim)] underline">
+            Load OCR for page {missing + 1}
+            <input type="file" className="hidden" accept=".json" onChange={async e => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              try { await repairPage(missing, file) }
+              catch (err) { window.alert(err.message) }
+            }} />
+          </label>
+        )}
         <button
           className="px-4 py-1 rounded-sm disabled:opacity-30 transition-colors"
           style={{ color: 'var(--paper-dim)' }}
@@ -263,7 +294,7 @@ export default function Reader({ book, onBack }) {
 
       {showSearch && (
         <SearchPanel
-          bookId={book.id}
+          pages={ocrPages}
           onJumpTo={jumpTo}
           onClose={() => setShowSearch(false)}
         />

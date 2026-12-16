@@ -1,133 +1,221 @@
 import { useEffect, useState } from 'react'
-import { getAllBooks, getPage, getOcr, saveBook, saveOcr, savePage } from '../db'
+import {
+  getAllBooks, getPage, getOcr, getPdf, saveBook, saveBookData, savePage, savePdf,
+  restoreOcrRepairs, saveOcrRepair,
+} from '../db'
 import { loadPdfDoc, renderPdfPage } from '../utils/pdfToImages'
 import { fetchOcrJson } from '../utils/r2'
-import { LOOKUP_VERSION } from '../utils/lookup'
+import { readRepair } from '../utils/ocrRepair'
+import { applyOcrCorrections } from '../utils/ocrCorrections'
+import { canReplaceOcr, shouldRefreshOcr } from '../utils/offline'
 
-// Session-level cache: survives navigation between books, cleared on page reload
-const sessionPdfDocs = new Map()
+// Retain only file handles if a browser can't persist large PDFs. Destroy
+// decoded documents on close so opening other books doesn't accumulate workers.
+const sessionFiles = new Map()
+
+export function forgetPdf(bookId) {
+  sessionFiles.delete(bookId)
+}
+
+export async function importBook(book, pages, file, replacing) {
+  // Don't overwrite a readable offline copy with a corrupt or unrelated PDF.
+  if (replacing) {
+    const doc = await loadPdfDoc(file)
+    const pageCount = doc.numPages
+    await doc.destroy()
+    if (pageCount !== pages.length) {
+      throw new Error(`Expected ${pages.length} PDF pages. The existing book has been kept.`)
+    }
+  }
+  try {
+    await saveBookData(book, pages, file)
+    forgetPdf(book.id)
+    return true
+  } catch (err) {
+    // Preserve a prior copy if a replacement fails. For a new title, keep
+    // the original select-from-Files workflow even when storage is tight.
+    if (replacing) throw err
+    await saveBookData(book, pages)
+    sessionFiles.set(book.id, file)
+    return false
+  }
+}
 
 export function useBookList() {
   const [books, setBooks] = useState([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+  const [revision, setRevision] = useState(0)
 
-  async function reload() {
+  useEffect(() => {
+    let cancelled = false
+    getAllBooks().then((items) => {
+      if (cancelled) return
+      setBooks(items)
+      setError(null)
+    }).catch(() => {
+      if (!cancelled) setError('Cannot access the library. Check browser storage and retry.')
+    }).finally(() => {
+      if (!cancelled) setLoading(false)
+    })
+    return () => { cancelled = true }
+  }, [revision])
+
+  function reload() {
     setLoading(true)
-    setBooks(await getAllBooks())
-    setLoading(false)
+    setRevision((n) => n + 1)
   }
 
-  useEffect(() => { reload() }, [])
-
-  return { books, loading, reload }
+  return { books, loading, reload, error }
 }
 
-export function useBookReader(book, pageIndex, pdfFile) {
-  const [leftImage, setLeftImage] = useState(null)
-  const [rightImage, setRightImage] = useState(null)
-  const [ocrPages, setOcrPages] = useState(null)
-  const [pdfPageCount, setPdfPageCount] = useState(null)
-  const [pdfReady, setPdfReady] = useState(
-    () => !book || book.storedAs !== 'pdf' || sessionPdfDocs.has(book.id)
-  )
+function usePdf(book, pdfFile) {
+  const [state, setState] = useState({})
 
-  // Reset and load OCR when book changes
   useEffect(() => {
-    if (!book) return
+    if (book.storedAs !== 'pdf') return
     let cancelled = false
-    setOcrPages(null)
-    setPdfPageCount(null)
-    setLeftImage(null)
-    setRightImage(null)
-    getOcr(book.id).then((pages) => { if (!cancelled) setOcrPages(pages) })
-
-    // Refresh older ranking formats opportunistically. Failure is ignored so
-    // opening and dictionary lookup continue to work fully offline.
-    if ((book.senseReranker?.lookupVersion ?? 0) < LOOKUP_VERSION) {
-      fetchOcrJson(book.id).then(async ({ pages, senseReranker }) => {
-        if (cancelled || (senseReranker?.lookupVersion ?? 0) < LOOKUP_VERSION) return
-        setOcrPages(pages)
-        await Promise.all([
-          saveOcr(book.id, pages),
-          saveBook({ ...book, senseReranker }),
-        ])
-      }).catch(() => {})
-    }
-
-    if (book.storedAs === 'pdf') {
-      setPdfReady(sessionPdfDocs.has(book.id))
-    } else {
-      setPdfReady(true)
-    }
-    return () => { cancelled = true }
-  }, [book?.id])
-
-  // Load PDF doc into session cache when user provides a file
-  useEffect(() => {
-    if (!pdfFile || !book || book.storedAs !== 'pdf') return
-    if (sessionPdfDocs.has(book.id)) { setPdfReady(true); return }
-    loadPdfDoc(pdfFile).then((doc) => {
-      sessionPdfDocs.set(book.id, doc)
-      setPdfReady(true)
-    })
-  }, [pdfFile, book?.id])
-
-  // A regenerated PDF can legitimately gain or lose normalization pages.
-  // Reconcile its cached metadata and OCR from the canonical source whenever
-  // the selected file's real page count changes, without any per-book rules.
-  useEffect(() => {
-    if (!book || book.storedAs !== 'pdf' || !pdfReady) return
-    const doc = sessionPdfDocs.get(book.id)
-    if (!doc) return
-    setPdfPageCount(doc.numPages)
-    if (doc.numPages === book.pageCount) return
-
-    let cancelled = false
-    fetchOcrJson(book.id).then(async ({ pages }) => {
-      if (cancelled || pages.length !== doc.numPages) return
-      setOcrPages(pages)
-      await Promise.all([
-        saveOcr(book.id, pages),
-        saveBook({ ...book, pageCount: doc.numPages }),
-      ])
-    }).catch(() => {
-      // The PDF remains readable offline; OCR refresh will retry next time.
-    })
-    return () => { cancelled = true }
-  }, [book, pdfReady])
-
-  // Render pages on demand
-  useEffect(() => {
-    if (!book) return
-
-    if (book.storedAs === 'pdf') {
-      if (!pdfReady) return
-      const doc = sessionPdfDocs.get(book.id)
-      if (!doc) return
-      setRightImage(null)
-      setLeftImage(null)
-      renderPdfPage(doc, pageIndex).then((img) => {
-        setRightImage(img)
-        // Cache page 0 as cover thumbnail for the library
-        if (pageIndex === 0) savePage(book.id, 0, img)
-      })
-      if (pageIndex + 1 < book.pageCount) {
-        renderPdfPage(doc, pageIndex + 1).then(setLeftImage)
+    let doc
+    async function open() {
+      const file = pdfFile ?? sessionFiles.get(book.id) ?? await getPdf(book.id)
+      if (cancelled) return
+      if (!file) {
+        setState({ pdfFile })
+        return
       }
-    } else {
-      // Legacy: pre-rendered images in IndexedDB
-      getPage(book.id, pageIndex).then(setRightImage)
-      getPage(book.id, pageIndex + 1).then(setLeftImage)
+      doc = await loadPdfDoc(file)
+      if (cancelled) {
+        await doc.destroy()
+        return
+      }
+      setState({ pdfFile, doc })
+      if (pdfFile && pdfFile.name.replace(/\.pdf$/i, '') !== book.id) {
+        setState({ pdfFile, doc, warning: 'Different filename. Using this PDF for this session only.' })
+        return
+      }
+      if (pdfFile && doc.numPages === book.pageCount) {
+        sessionFiles.set(book.id, pdfFile)
+        savePdf(book.id, pdfFile).catch(() => {
+          if (!cancelled) setState({ pdfFile, doc, warning: 'Re-select your PDF after reloading. Storage is full or unavailable.' })
+        })
+      }
     }
-  }, [book?.id, pageIndex, pdfReady])
 
+    open().catch(() => {
+      if (!cancelled) setState({ pdfFile, error: 'Could not open this PDF. Select a local copy to retry.' })
+    })
+    return () => {
+      cancelled = true
+      doc?.destroy().catch(() => {})
+    }
+  }, [book, pdfFile])
+
+  return state.pdfFile === pdfFile ? state : { loading: true }
+}
+
+function useOcr(book, pageCount, pdfFile) {
+  const [pages, setPages] = useState(null)
+
+  useEffect(() => {
+    if (!pageCount) return
+    let cancelled = false
+    async function load() {
+      const cached = await restoreOcrRepairs(book.id, await getOcr(book.id))
+      if (cancelled) return
+      setPages(applyOcrCorrections(book.id, cached))
+      if (pdfFile && pdfFile.name.replace(/\.pdf$/i, '') !== book.id) return
+      if (!navigator.onLine || !shouldRefreshOcr(book, cached, pageCount)) return
+
+      const version = book.senseReranker?.lookupVersion ?? 0
+      // Prefer the server timestamp so clock skew on the device won't
+      // suppress updates. Older imports only recorded local timestamps.
+      const since = cached?.length === pageCount
+        ? book.ocrModifiedAt ?? book.ocrCheckedAt ?? book.importedAt : 0
+      const fresh = await fetchOcrJson(book.id, since)
+      if (cancelled) return
+      // Remember the last file examined even if no upgrade applies. This
+      // keeps a republished, identical file from downloading every day.
+      const updated = {
+        ...book, ocrCheckedAt: Date.now(),
+        ocrModifiedAt: fresh?.ocrModifiedAt ?? book.ocrModifiedAt,
+      }
+      if (!canReplaceOcr(fresh, cached, pageCount, version, book.ocrRevision)) {
+        if (cached?.length === pageCount) await saveBook(updated)
+        return
+      }
+      const restored = await restoreOcrRepairs(book.id, fresh.pages)
+      if (cancelled) return
+      setPages(applyOcrCorrections(book.id, restored))
+      // If a newly selected PDF has a different number of pages, persist
+      // it only once the matching OCR is available to save alongside it.
+      await saveBookData(
+        {
+          ...updated, pageCount, senseReranker: fresh.senseReranker,
+          ocrRevision: fresh.ocrRevision,
+        },
+        fresh.pages,
+        pageCount !== book.pageCount ? pdfFile : null,
+      )
+      if (pageCount !== book.pageCount && pdfFile) forgetPdf(book.id)
+    }
+
+    load().catch(() => {
+      // A missing update must never block offline reading or erase local OCR.
+    })
+    return () => { cancelled = true }
+  }, [book, pageCount, pdfFile])
+
+  async function repairPage(index, file) {
+    if (!file || !pages || pages[index]?.width) return
+    const page = readRepair(JSON.parse(await file.text()), book.id, pages.length, index)
+    await saveOcrRepair(book.id, pages.length, index, page)
+    setPages(current => current.map((value, i) => i === index && !value?.width ? page : value))
+  }
+
+  return { ocrPages: pages, repairPage }
+}
+
+export function useBookReader(book, pageIndex, pdfFile, landscape) {
+  const pdf = usePdf(book, pdfFile)
+  const needsPdf = book.storedAs === 'pdf' && !pdf.doc
+  const pageCount = pdf.doc?.numPages ?? book.pageCount
+  const { ocrPages, repairPage } = useOcr(book, needsPdf ? null : pageCount, pdfFile)
+  const [spread, setSpread] = useState(null)
+
+  useEffect(() => {
+    if (needsPdf || pageIndex < 0 || pageIndex >= pageCount) return
+    let cancelled = false
+    const image = (i) => pdf.doc ? renderPdfPage(pdf.doc, i) : getPage(book.id, i)
+
+    async function render() {
+      const facing = landscape && pageIndex + 1 < pageCount
+      const [right, left] = await Promise.all([
+        image(pageIndex).catch(() => null),
+        facing ? image(pageIndex + 1).catch(() => null) : null,
+      ])
+      if (cancelled) return
+      const error = !right || (facing && !left) ? 'Could not render this page.' : null
+      setSpread({ book, pageIndex, right, left, error })
+      if (pdf.doc && pageIndex === 0 && right) savePage(book.id, 0, right).catch(() => {})
+    }
+    render()
+    return () => { cancelled = true }
+  }, [book, needsPdf, pdf.doc, pageIndex, pageCount, landscape])
+
+  // Rapid navigation can finish an old render after the next page is shown.
+  // Never expose a new page's tap targets over the previous page's image.
+  const current = spread?.book === book && spread.pageIndex === pageIndex ? spread : null
   return {
-    rightImage,
-    leftImage,
-    rightOcr: ocrPages?.[pageIndex] ?? null,
-    leftOcr: ocrPages?.[pageIndex + 1] ?? null,
-    ocrPages,
-    pageCount: pdfPageCount ?? book?.pageCount ?? 0,
-    needsPdf: book?.storedAs === 'pdf' && !pdfReady,
+    rightImage: current?.right,
+    leftImage: current?.left,
+    rightOcr: current?.right ? ocrPages?.[pageIndex] : null,
+    leftOcr: current?.left ? ocrPages?.[pageIndex + 1] : null,
+    ocrPages, repairPage,
+    pageCount,
+    needsPdf,
+    pdfMismatch: !!pdf.doc && pageCount !== (ocrPages?.length ?? book.pageCount),
+    pdfLoading: pdf.loading,
+    pdfError: pdf.error,
+    warning: current?.error ?? pdf.warning,
   }
 }

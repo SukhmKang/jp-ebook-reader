@@ -38,6 +38,7 @@ test('page jumps select the spread containing the requested page', () => {
 })
 
 test('odd and even page counts end without an invalid facing page', () => {
+  assert.equal(nextPageIndex(258, 260, true), 258)
   assert.deepEqual(spreadState(258, 260, true), {
     singlePage: false,
     lastVisiblePage: 259,

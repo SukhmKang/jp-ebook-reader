@@ -1,60 +1,170 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useKuromoji } from '../hooks/useKuromoji'
 import { useDict } from '../hooks/useDict'
 import { explainInJapanese } from '../utils/openai'
 
-export default function DictPopup({ tap, storyContext, onClose }) {
-  const { tokenizer, ready: kReady } = useKuromoji()
-  const { lookup, ready: dReady } = useDict()
-  const [results, setResults] = useState(null)
+function Entry({ entry, term }) {
+  const [expanded, setExpanded] = useState(false)
+  const senses = entry.senses
+  const meanings = senses?.length ? senses.map(s => s.glosses.join('; ')) : entry.meanings ?? []
+  const readings = (entry.readings ?? [entry.reading]).filter(Boolean)
+  const title = entry.headword ?? term
+  return (
+    <div className="border-b py-2.5" style={{ borderColor: 'var(--ink-line)' }}>
+      <div className="flex flex-wrap items-baseline gap-x-2">
+        <span className="text-lg font-display">{title}</span>
+        <span className="text-sm text-[var(--paper-dim)]">{readings.filter(r => r !== title).join('、')}</span>
+        <span className="text-xs text-[var(--paper-dim)]">{entry.pos?.join(', ')}</span>
+        {entry.common && <span className="text-[11px] text-[#e49979]">common</span>}
+      </div>
+      <ol className="text-sm list-decimal pl-5 mt-1 space-y-1">
+        {meanings.slice(0, expanded ? undefined : 3).map((meaning, i) => (
+          <li key={i}>
+            {meaning}
+            {entry.contextualSenseId && senses?.[i]?.id === entry.contextualSenseId && (
+              <span className="ml-2 text-xs text-[#f0b487]" title="文脈に合う意味" aria-label="文脈に合う意味">★</span>
+            )}
+          </li>
+        ))}
+      </ol>
+      {meanings.length > 3 && (
+        <button className="text-xs text-[var(--paper-dim)] py-1.5" onClick={() => setExpanded(!expanded)}>
+          {expanded ? 'Show less' : `Show ${meanings.length - 3} more meanings`}
+        </button>
+      )}
+    </div>
+  )
+}
+
+function Definitions({ match }) {
+  const [showAll, setShowAll] = useState(false)
+  const entries = match.groups.flatMap(({ term, entries }) => entries.map(entry => ({ term, entry })))
+  return (
+    <>
+      {match.name && (
+        <p className="text-sm pt-2 text-[#f0b487]">
+          {match.name.text} {match.name.reading} · likely a name
+        </p>
+      )}
+      {entries.slice(0, showAll ? undefined : 4).map(({ entry, term }, i) => (
+        <Entry key={entry.id ?? `${term}-${i}`} entry={entry} term={term} />
+      ))}
+      {entries.length > 4 && (
+        <button className="w-full py-2 text-sm text-[var(--paper-dim)]" onClick={() => setShowAll(!showAll)}>
+          {showAll ? 'Fewer entries' : `Show ${entries.length - 4} more entries`}
+        </button>
+      )}
+    </>
+  )
+}
+
+function Explain({ tap, storyContext }) {
   const [explaining, setExplaining] = useState(false)
   const [explanation, setExplanation] = useState('')
-  const [explainError, setExplainError] = useState(null)
-  const [userPrompt, setUserPrompt] = useState('')
-  const isComposingRef = useRef(false)
-  const overlayRef = useRef(null)
-
+  const [error, setError] = useState(null)
+  const [prompt, setPrompt] = useState('')
+  const [online, setOnline] = useState(navigator.onLine)
   useEffect(() => {
-    if (!tap || !dReady) return
-    setResults(lookup(tokenizer, tap))
-    setExplaining(false)
-    setExplanation('')
-    setExplainError(null)
-    setUserPrompt('')
-  }, [tap, kReady, dReady])
+    const update = () => setOnline(navigator.onLine)
+    window.addEventListener('offline', update)
+    window.addEventListener('online', update)
+    return () => {
+      window.removeEventListener('offline', update)
+      window.removeEventListener('online', update)
+    }
+  }, [])
 
-  async function handleExplain() {
+  async function explain() {
     setExplaining(true)
     setExplanation('')
-    setExplainError(null)
+    setError(null)
     try {
-      await explainInJapanese(
-        tap.paraText,
-        tap.pageText ?? null,
-        (chunk) => setExplanation((s) => s + chunk),
-        userPrompt,
-        storyContext,
-      )
+      await explainInJapanese(tap.paraText, tap.pageText ?? null,
+        chunk => setExplanation(s => s + chunk), prompt, storyContext)
     } catch (err) {
-      setExplainError(err.message)
+      setError(err.message)
+    } finally {
+      setExplaining(false)
     }
   }
 
-  // Pin overlay to visual viewport so it stays visible when zoomed in on iOS
+  if (!online) return <p className="text-xs mt-3 text-[var(--paper-dim)]">Explanations require a connection.</p>
+  return (
+    <div className="mt-3">
+      <input
+        type="text"
+        placeholder="気になる点（任意）"
+        value={prompt}
+        onChange={e => setPrompt(e.target.value)}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing && !explaining) explain()
+        }}
+        className="w-full rounded-sm px-3 py-1.5 mb-2 bg-[var(--ink)]"
+      />
+      <button
+        onClick={explain}
+        disabled={explaining}
+        className="text-sm disabled:opacity-50 px-3 py-2 rounded-sm w-full font-display border text-[#e49979]"
+      >
+        {explaining ? 'やさしく説明中…' : 'やさしく説明'}
+      </button>
+      {error && <p className="text-xs mt-2 text-[#e49979]">{error}</p>}
+      {explanation && (
+        <div className="text-sm mt-3 leading-relaxed prose prose-sm prose-invert prose-p:my-1 prose-li:my-0 max-w-none">
+          <ReactMarkdown remarkPlugins={[remarkGfm]}>{explanation}</ReactMarkdown>
+        </div>
+      )}
+    </div>
+  )
+}
+
+export default function DictPopup({ tap, storyContext, onClose }) {
+  const { tokenizer } = useKuromoji()
+  const { lookup, ready, error, retry } = useDict()
+  const [target, setTarget] = useState(tap)
+  const [selection, setSelection] = useState(null)
+  const [edit, setEdit] = useState(null)
+  const overlayRef = useRef(null)
+  const bodyRef = useRef(null)
+  const results = useMemo(() => lookup(tokenizer, target), [lookup, tokenizer, target])
+  const match = results.find(r => r.span === selection) ?? results[0]
+  const span = match?.span ?? target.text
+  const start = match?.offset ?? target.charOffset
+  const text = target.paraText
+  const left = Array.from(text.slice(0, start))
+  const right = Array.from(text.slice(start))
+  const before = left.slice(-5).join('')
+  const after = Array.from(text.slice(start + span.length)).slice(0, 6).join('')
+
+  useEffect(() => { bodyRef.current?.scrollTo(0, 0) }, [start, span])
+
+  function select(next) {
+    setTarget(next)
+    setEdit(null)
+    setSelection(null)
+  }
+
+  function move(offset) {
+    const word = target.words?.find(w => w.charOffset === offset)?.word
+    select({
+      ...target, exact: true, hitOffset: offset, charOffset: offset,
+      text: word?.text ?? Array.from(text.slice(offset))[0], senseRanking: word?.sense_ranking,
+    })
+  }
+
+  // Pin the sheet to the visual viewport during iOS zoom and keyboard changes.
   useEffect(() => {
     const vv = window.visualViewport
     if (!vv) return
-
     function update() {
       if (!overlayRef.current) return
-      overlayRef.current.style.top = `${vv.offsetTop}px`
-      overlayRef.current.style.left = `${vv.offsetLeft}px`
-      overlayRef.current.style.width = `${vv.width}px`
-      overlayRef.current.style.height = `${vv.height}px`
+      Object.assign(overlayRef.current.style, {
+        top: `${vv.offsetTop}px`, left: `${vv.offsetLeft}px`,
+        width: `${vv.width}px`, height: `${vv.height}px`,
+      })
     }
-
     update()
     vv.addEventListener('scroll', update)
     vv.addEventListener('resize', update)
@@ -64,105 +174,62 @@ export default function DictPopup({ tap, storyContext, onClose }) {
     }
   }, [])
 
-  const loading = !dReady || results === null
-
   return (
-    <div
-      ref={overlayRef}
-      className="fixed z-50"
-      style={{ top: 0, left: 0, width: '100vw', height: '100vh' }}
-      onClick={onClose}
-    >
-      <div
-        className="absolute bottom-0 left-0 right-0 rounded-t-2xl shadow-2xl max-h-64 overflow-y-auto border-t-2"
-        style={{ background: 'var(--ink-soft)', borderColor: 'var(--vermillion)' }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex justify-between items-center px-4 pt-4 pb-2">
-          {/* Show the span the lookup actually matched (may extend past the
-              tapped OCR fragment, e.g. 答え -> 答えた), falling back to the
-              raw tap text while loading / when nothing matched. */}
-          <span className="text-lg font-display" style={{ color: 'var(--paper)' }}>{results?.[0]?.span ?? tap.text}</span>
-          <button className="text-xl leading-none transition-colors" style={{ color: 'var(--paper-faint)' }} onClick={onClose}>×</button>
-        </div>
-
-        <div className="px-4 pb-4">
-          {loading && <p className="text-sm" style={{ color: 'var(--paper-faint)' }}>Looking up...</p>}
-
-          {!loading && results.length === 0 && (
-            <p className="text-sm" style={{ color: 'var(--paper-faint)' }}>No results found.</p>
-          )}
-
-          {!loading && results.map(({ term, entries }) =>
-            entries.map((entry, i) => (
-              <div key={entry.id ?? `${term}-${i}`} className="mb-3 border-t pt-2 first:border-0 first:pt-0" style={{ borderColor: 'var(--ink-line)' }}>
-                <div className="flex items-baseline gap-2 mb-1">
-                  <span className="text-base font-display" style={{ color: 'var(--paper)' }}>{entry.headword ?? term}</span>
-                  <span className="text-sm" style={{ color: 'var(--paper-faint)' }}>
-                    {(entry.readings ?? [entry.reading]).filter(Boolean).slice(0, 4).join('、')}
-                  </span>
-                  {entry.common && <span className="text-[10px]" style={{ color: 'var(--vermillion)' }}>common</span>}
-                </div>
-                <div className="text-xs mb-1" style={{ color: 'var(--paper-faint)' }}>{entry.pos?.join(', ')}</div>
-                <ol className="text-sm list-decimal list-inside space-y-0.5" style={{ color: 'var(--paper-dim)' }}>
-                  {entry.meanings?.map((m, mi) => (
-                    <li key={mi}>
-                      {m}
-                      {entry.contextualSenseId != null && entry.senses?.[mi]?.id === entry.contextualSenseId && (
-                        <span
-                          className="ml-1 inline-block text-[10px] align-middle leading-none"
-                          style={{ color: 'var(--vermillion)' }}
-                          title="文脈に合う意味"
-                          aria-label="文脈に合う意味"
-                        >
-                          ★
-                        </span>
-                      )}
-                    </li>
-                  ))}
-                </ol>
-              </div>
-            ))
-          )}
-
-          {/* Explain section */}
-          {!loading && (
-            <div className="border-t mt-3 pt-3" style={{ borderColor: 'var(--ink-line)' }}>
-              <p className="text-xs mb-1 truncate" style={{ color: 'var(--paper-faint)' }}>「{tap.paraText}」</p>
-              <input
-                type="text"
-                placeholder="気になる点（任意）"
-                value={userPrompt}
-                onChange={(e) => setUserPrompt(e.target.value)}
-                onCompositionStart={() => { isComposingRef.current = true }}
-                onCompositionEnd={() => { isComposingRef.current = false }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !isComposingRef.current && !explaining) handleExplain()
-                }}
-                className="w-full text-sm rounded-sm px-3 py-1.5 mb-2 outline-none focus:ring-1 placeholder:opacity-60"
-                style={{ background: 'var(--ink)', color: 'var(--paper)', borderColor: 'var(--vermillion)' }}
-              />
-              <button
-                onClick={handleExplain}
-                disabled={explaining}
-                className="text-xs disabled:opacity-50 px-3 py-1.5 rounded-sm w-full font-display border transition-colors"
-                style={{ borderColor: 'var(--vermillion)', color: 'var(--vermillion)', letterSpacing: '0.1em' }}
-              >
-                {explaining && !explanation ? 'やさしく説明中…' : 'やさしく説明'}
-              </button>
-
-              {explainError && (
-                <p className="text-xs mt-2" style={{ color: 'var(--vermillion)' }}>{explainError}</p>
-              )}
-
-              {explanation && (
-                <div className="text-sm mt-3 leading-relaxed prose prose-sm prose-invert prose-p:my-1 prose-li:my-0 max-w-none" style={{ color: 'var(--paper-dim)' }}>
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{explanation}</ReactMarkdown>
-                  {explaining && <span className="animate-pulse">▌</span>}
-                </div>
-              )}
+    <div ref={overlayRef} className="fixed inset-0 z-50" onClick={onClose}>
+      <div role="dialog" aria-label="Dictionary" className="absolute bottom-0 inset-x-0 flex flex-col max-h-[72%] rounded-t-2xl shadow-2xl border-t-2 border-[var(--vermillion)] bg-[var(--ink-soft)]"
+        onClick={e => e.stopPropagation()}>
+        <div className="shrink-0 px-3 py-1 border-b border-[var(--ink-line)]">
+          <div className="flex gap-1 items-center">
+            {edit === null ? (
+              <>
+                <button className="p-2 disabled:opacity-30" disabled={!left.length}
+                  aria-label="Previous character" onClick={() => move(start - left.at(-1).length)}>‹</button>
+                <button className="min-w-0 py-1 truncate text-sm text-[var(--paper-dim)]"
+                  aria-label="Edit lookup" onClick={() => setEdit(span)}>
+                  {before}<strong className="text-[var(--paper)] text-lg bg-[var(--vermillion-soft)] px-0.5">{span}</strong>{after}
+                </button>
+                <button className="p-2 disabled:opacity-30" disabled={right.length < 2}
+                  aria-label="Next character" onClick={() => move(start + right[0].length)}>›</button>
+                <button className="ml-auto p-2 text-xs text-[#e49979]" onClick={() => setEdit(span)}>Edit</button>
+                {target.manual && <button className="p-1 text-xs" onClick={() => select(tap)}>Reset</button>}
+              </>
+            ) : (
+              <form className="flex flex-1 min-w-0 items-center gap-2" onSubmit={e => {
+                e.preventDefault()
+                const value = edit.trim()
+                if (value) select({ text: value, paraText: value, charOffset: 0, exact: true, manual: true })
+              }}>
+                <input autoFocus aria-label="Lookup text" className="flex-1 min-w-0 rounded bg-[var(--ink)] p-2"
+                  value={edit} onChange={e => setEdit(e.target.value)} onFocus={e => e.target.select()}
+                  onKeyDown={e => { if (e.key === 'Escape') setEdit(null) }} />
+                <button type="submit" className="text-sm text-[#e49979]">Look up</button>
+                <button type="button" className="text-xs" onClick={() => setEdit(null)}>Cancel</button>
+              </form>
+            )}
+            <button className="px-2 py-1 text-xl" aria-label="Close dictionary" onClick={onClose}>×</button>
+          </div>
+          {results.length > 1 && edit === null && (
+            <div className="flex gap-1.5 overflow-x-auto pb-1">
+              {results.map(result => (
+                <button key={result.span} aria-pressed={result === match} onClick={() => setSelection(result.span)}
+                  className="shrink-0 rounded px-2 py-1 text-sm bg-[var(--ink)] aria-pressed:bg-[var(--vermillion)] aria-pressed:text-white">
+                  {result.span}
+                </button>
+              ))}
             </div>
           )}
+        </div>
+        <div ref={bodyRef} className="px-4 pb-4 overflow-y-auto overscroll-contain">
+          {error ? (
+            <p className="mt-3 text-sm">{error} <button className="underline" onClick={retry}>Retry</button></p>
+          ) : !ready ? (
+            <p className="mt-3 text-sm">Loading dictionary…</p>
+          ) : match ? (
+            <Definitions key={`${start}:${span}`} match={match} />
+          ) : (
+            <p className="mt-3 text-sm">No match. Change the starting character or edit the scanned text.</p>
+          )}
+          {ready && !target.manual && <Explain tap={tap} storyContext={storyContext} />}
         </div>
       </div>
     </div>

@@ -48,21 +48,21 @@ function PagePanel({ imageData, ocrPage, onWordTap, single = false }) {
     <div
       ref={containerRef}
       data-page-panel
-      className={`relative h-full ${single ? 'w-full' : 'flex-shrink-0'}`}
+      className={`relative h-full ${single ? 'w-full' : 'min-w-0'}`}
     >
       {imageData ? (
         <img
           ref={imgRef}
           src={imageData}
           alt=""
-          className={single ? "h-full w-full object-contain" : "h-full w-auto"}
+          className={single ? "h-full w-full object-contain" : "h-full w-auto object-contain"}
           draggable={false}
           onLoad={updateRect}
         />
       ) : (
         <div className="h-full aspect-[2/3] bg-zinc-900" />
       )}
-      <WordOverlay ocrPage={ocrPage} imageRect={imageRect} onWordTap={onWordTap} />
+      <WordOverlay ocrPage={ocrPage} imageRect={imageData ? imageRect : null} onWordTap={onWordTap} />
     </div>
   )
 }
@@ -192,7 +192,7 @@ export default function PageSpread({
         }
       }}
     >
-      <div className={`flex h-full ${singlePage ? 'w-full' : ''}`}>
+      <div className={`flex h-full max-w-full ${singlePage ? 'w-full' : ''}`}>
         {!singlePage && (
           <PagePanel imageData={leftImage} ocrPage={leftOcr} onWordTap={onWordTap} />
         )}

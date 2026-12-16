@@ -37,20 +37,10 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       workbox: {
-        globPatterns: ['**/*.{js,css,html,ico,png,svg,mjs}'],
+        // Precache the tokenizer with the reader so the first tap can be
+        // offline. Versioned JMdict downloads live in IndexedDB only.
+        globPatterns: ['**/*.{js,css,html,ico,png,svg,mjs}', 'kuromoji/*.dat.gz'],
         maximumFileSizeToCacheInBytes: 30 * 1024 * 1024,
-        runtimeCaching: [
-          {
-            urlPattern: /jmdict\.json/,
-            handler: 'CacheFirst',
-            options: { cacheName: 'dict-cache', rangeRequests: true },
-          },
-          {
-            urlPattern: /\/kuromoji\/.*/,
-            handler: 'CacheFirst',
-            options: { cacheName: 'kuromoji-cache' },
-          },
-        ],
       },
       manifest: {
         name: 'Manga Reader',

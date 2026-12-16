@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { fetchOcrJson, parseOcrJson } from '../src/utils/r2.js'
+import {
+  canReplaceOcr,
+  createDictionaryCache,
+  DICT_VERSION,
+  shouldRefreshOcr,
+  writePdf,
+} from '../src/utils/offline.js'
+
+const dictionary = {
+  __meta__: { version: DICT_VERSION },
+  terms: { 鞄: ['1'] },
+  entries: { 1: { headword: '鞄' } },
+}
+
+const unavailable = async () => { throw new Error('network or storage unavailable') }
+
+test('a downloaded dictionary opens without any network request or write', async () => {
+  const calls = []
+  const cache = createDictionaryCache({
+    read: async () => ({ data: dictionary, version: DICT_VERSION }),
+    download: async () => calls.push('download'),
+    write: async () => calls.push('write'),
+  })
+  assert.deepEqual(await cache.get(), { data: dictionary, cached: true })
+  assert.deepEqual(calls, [])
+})
+
+test('a cold start offline can retry, and simultaneous consumers share a single load', async () => {
+  let attempts = 0
+  const writes = []
+  const cache = createDictionaryCache({
+    read: async () => null,
+    download: async () => {
+      if (++attempts === 1) throw new Error('offline')
+      return dictionary
+    },
+    write: async (...args) => writes.push(args),
+  })
+  const first = cache.get()
+  assert.equal(cache.get(), first)
+  await assert.rejects(first, /offline/)
+  assert.equal(cache.current, null)
+  const [library, popup] = await Promise.all([cache.get(), cache.get()])
+  assert.equal(library, popup)
+  assert.equal(library, cache.current)
+  assert.equal(library.cached, true)
+  assert.equal(attempts, 2)
+  assert.deepEqual(writes, [[dictionary, DICT_VERSION]])
+})
+
+test('prior flat dictionaries survive offline or malformed upgrades', async () => {
+  const data = { 鞄: [{ reading: 'かばん' }] }
+  for (const download of [unavailable, async () => ({ error: 'incomplete' })]) {
+    const cache = createDictionaryCache({
+      read: async () => ({ data, version: 3 }),
+      download,
+      write: unavailable,
+    })
+    assert.deepEqual(await cache.get(), { data, cached: true })
+  }
+})
+
+test('storage errors still allow live lookup without claiming offline readiness', async () => {
+  const cache = createDictionaryCache({ read: unavailable, download: async () => dictionary, write: unavailable })
+  assert.deepEqual(await cache.get(), { data: dictionary, cached: false })
+})
+
+test('skip repeated large OCR downloads, refresh missing and incompatible copies', () => {
+  const pages = new Array(528)
+  const day = 24 * 60 * 60 * 1000
+  const checked = { ocrCheckedAt: day }
+  assert.equal(shouldRefreshOcr(checked, pages, 528, day + 1), false)
+  assert.equal(shouldRefreshOcr(checked, pages, 528, 2 * day), true)
+  assert.equal(shouldRefreshOcr(checked, null, 528, day + 1), true)
+  assert.equal(shouldRefreshOcr(checked, pages, 529, day + 1), true)
+  assert.equal(shouldRefreshOcr({ senseReranker: { lookupVersion: 1 } }, pages, 528), true)
+  const v2 = { ...checked, senseReranker: { lookupVersion: 2 } }
+  assert.equal(shouldRefreshOcr(v2, pages, 528, day + 1), false)
+  assert.equal(shouldRefreshOcr(v2, pages, 528, 2 * day), true)
+  const v3 = { ...checked, senseReranker: { lookupVersion: 3 } }
+  assert.equal(shouldRefreshOcr(v3, pages, 528, day + 1), false)
+  assert.equal(shouldRefreshOcr(v3, pages, 528, 2 * day), true)
+})
+
+test('one-byte GET avoids large downloads until the R2 file changes', async (t) => {
+  const when = Date.UTC(2026, 11, 16)
+  const headers = { 'Last-Modified': new Date(when).toUTCString() }
+  const calls = []
+  const book = { filename: 'a b', ocr_revision: 1, pages: [null] }
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, '/test/a%20b.json')
+    assert.equal(options.cache, 'no-store')
+    const range = options.headers?.Range
+    calls.push(range ?? 'full')
+    return range ? new Response('{', { status: 206, headers }) : Response.json(book, { headers })
+  })
+  assert.equal(await fetchOcrJson(book.filename, when, '/test'), null)
+  assert.deepEqual(calls, ['bytes=0-0'])
+  const update = await fetchOcrJson(book.filename, when - 1000, '/test')
+  assert.equal(update.ocrModifiedAt, when)
+  assert.equal(update.ocrRevision, 1)
+  assert.deepEqual(calls, ['bytes=0-0', 'bytes=0-0', 'full'])
+})
+
+test('OCR updates repair missing pages independently of the ranking version', () => {
+  const page = { width: 100, height: 100, full_text: '鞄', blocks: [{ paragraphs: [] }] }
+  const raw = { filename: 'book', pages: [page, null], page_count: 2 }
+  const cached = parseOcrJson('book', raw)
+  assert.equal(cached.ocrRevision, 0)
+  assert.throws(() => parseOcrJson('other', raw))
+  assert.throws(() => parseOcrJson('book', { ...raw, page_count: 3 }))
+  assert.throws(() => parseOcrJson('book', { ...raw, ocr_revision: '1' }))
+  assert.throws(() => parseOcrJson('book', { ...raw, pages: [page, {}] }))
+  assert.throws(() => parseOcrJson('book', { ...raw, pages: [page, { ...page, page_index: 0 }] }))
+  for (const version of [0, 2]) {
+    const update = parseOcrJson('book', {
+      ...raw, pages: [page, page], ocr_revision: 1,
+      sense_reranker: version ? { lookupVersion: version } : null,
+    })
+    assert.equal(canReplaceOcr(update, cached.pages, 2, version, 0), true)
+    assert.equal(canReplaceOcr(update, cached.pages, 2, version, 1), false)
+    assert.equal(canReplaceOcr(update, cached.pages, 2, version, 2), false)
+    const partial = { ...update, pages: [cached.pages[1], page] }
+    assert.equal(canReplaceOcr(partial, cached.pages, 2, version), false)
+  }
+  assert.equal(canReplaceOcr({ ...cached, ocrRevision: 1 }, cached.pages, 2, 2), false)
+  const olderText = { ...cached, senseReranker: { lookupVersion: 3 } }
+  assert.equal(canReplaceOcr(olderText, cached.pages, 2, 2, 1), false)
+})
+
+test('background refresh never displaces matching OCR with a different page count or stale rankings', () => {
+  const pages = [{}, {}]
+  assert.equal(canReplaceOcr({ pages }, pages, 2), false)
+  assert.equal(canReplaceOcr({ pages }, null, 2), true)
+  assert.equal(canReplaceOcr({ pages }, [{}], 2), true)
+  const update = { pages, senseReranker: { lookupVersion: 2 } }
+  assert.equal(canReplaceOcr(update, pages, 2), true)
+  assert.equal(canReplaceOcr(update, pages, 3), false)
+  assert.equal(canReplaceOcr(null, pages, 2, 2), false)
+  assert.equal(canReplaceOcr(update, pages, 2, 2), false)
+  assert.equal(canReplaceOcr({ pages, senseReranker: { lookupVersion: 3 } }, pages, 2, 2), false)
+})
+
+test('WebKit File/Blob storage errors retry with bytes in a new transaction', async () => {
+  const pdf = new Blob(['sample'])
+  for (const name of ['UnknownError', 'DataCloneError']) {
+    const writes = []
+    await writePdf(pdf, async (record) => {
+      writes.push(record)
+      if (record.blob) throw new DOMException('File storage unsupported', name)
+    })
+    assert.deepEqual(writes, [{ blob: pdf }, { bytes: await pdf.arrayBuffer() }])
+  }
+})
+
+test('a quota failure does not copy the entire PDF into memory to retry', async () => {
+  const quota = new DOMException('Full', 'QuotaExceededError')
+  const file = { arrayBuffer: () => assert.fail('unexpected PDF copy') }
+  await assert.rejects(writePdf(file, async () => { throw quota }), quota)
+})
