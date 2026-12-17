@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { useKuromoji } from '../hooks/useKuromoji'
 import { useDict } from '../hooks/useDict'
+import { useExplanation } from '../hooks/useExplanation'
 import { explainInJapanese } from '../utils/openai'
+import PenButton from './PenButton'
 
 function Entry({ entry, term }) {
   const [expanded, setExpanded] = useState(false)
@@ -64,11 +66,13 @@ function Definitions({ match }) {
 }
 
 function Explain({ tap, storyContext }) {
-  const [explaining, setExplaining] = useState(false)
-  const [explanation, setExplanation] = useState('')
-  const [error, setError] = useState(null)
   const [prompt, setPrompt] = useState('')
+  const [showPrompt, setShowPrompt] = useState(false)
   const [online, setOnline] = useState(navigator.onLine)
+  const send = useCallback((question, append, signal) =>
+    explainInJapanese(tap.paraText, tap.pageText ?? null, append, question, storyContext, signal),
+  [tap, storyContext])
+  const { explain, explaining, explanation, error } = useExplanation(send)
   useEffect(() => {
     const update = () => setOnline(navigator.onLine)
     window.addEventListener('offline', update)
@@ -79,40 +83,40 @@ function Explain({ tap, storyContext }) {
     }
   }, [])
 
-  async function explain() {
-    setExplaining(true)
-    setExplanation('')
-    setError(null)
-    try {
-      await explainInJapanese(tap.paraText, tap.pageText ?? null,
-        chunk => setExplanation(s => s + chunk), prompt, storyContext)
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setExplaining(false)
-    }
-  }
-
   if (!online) return <p className="text-xs mt-3 text-[var(--paper-dim)]">Explanations require a connection.</p>
   return (
     <div className="mt-3">
-      <input
-        type="text"
-        placeholder="気になる点（任意）"
-        value={prompt}
-        onChange={e => setPrompt(e.target.value)}
-        onKeyDown={e => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing && !explaining) explain()
-        }}
-        className="w-full rounded-sm px-3 py-1.5 mb-2 bg-[var(--ink)]"
-      />
-      <button
-        onClick={explain}
-        disabled={explaining}
-        className="text-sm disabled:opacity-50 px-3 py-2 rounded-sm w-full font-display border text-[#e49979]"
-      >
-        {explaining ? 'やさしく説明中…' : 'やさしく説明'}
-      </button>
+      {/* Keep the optional handwriting target away from ordinary Pencil taps. */}
+      {showPrompt && (
+        <input
+          autoFocus
+          type="text"
+          aria-label="気になる点（任意）"
+          placeholder="気になる点（任意）"
+          value={prompt}
+          onChange={e => setPrompt(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && !explaining) explain(prompt)
+          }}
+          className="w-full rounded-sm px-3 py-2 mb-4 bg-[var(--ink)]"
+        />
+      )}
+      <div className="flex gap-2">
+        <PenButton
+          onPress={() => explain(showPrompt ? prompt : '')}
+          disabled={explaining}
+          className="text-sm disabled:opacity-50 px-3 py-2 rounded-sm flex-1 font-display border text-[#e49979]"
+        >
+          {explaining ? 'やさしく説明中…' : 'やさしく説明'}
+        </PenButton>
+        <PenButton
+          onPress={() => setShowPrompt(!showPrompt)}
+          aria-expanded={showPrompt}
+          className="px-2 text-sm text-[var(--paper-dim)]"
+        >
+          {showPrompt ? '質問を閉じる' : '質問を追加'}
+        </PenButton>
+      </div>
       {error && <p className="text-xs mt-2 text-[#e49979]">{error}</p>}
       {explanation && (
         <div className="text-sm mt-3 leading-relaxed prose prose-sm prose-invert prose-p:my-1 prose-li:my-0 max-w-none">

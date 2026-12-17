@@ -1,0 +1,18 @@
+# Import inside the api.sknitterinstance.com site, before its default proxy.
+@jpReader {
+	host api.sknitterinstance.com
+	path /reader/health /reader/api/explain
+}
+handle @jpReader {
+	uri strip_prefix /reader
+	request_body {
+		max_size 3145728
+	}
+	# Discard any supplied chain. Caddy adds the peer IP when proxying.
+	request_header -X-Forwarded-For
+	reverse_proxy 127.0.0.1:18129 {
+		header_down Cache-Control "no-store, no-transform"
+		header_down X-Content-Type-Options nosniff
+		# Caddy flushes text/event-stream as it arrives. Keep disconnect cancellation.
+	}
+}
