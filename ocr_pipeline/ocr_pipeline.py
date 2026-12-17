@@ -1,144 +1,38 @@
 #!/usr/bin/env python3
-"""
-OCR Pipeline — extract pages from a PDF, run Google Cloud Vision OCR,
-and upload results as structured JSON to Cloudflare R2.
-"""
+"""Extract, check and publish Japanese book OCR to Cloudflare R2."""
 
 import argparse
-import base64
+import hashlib
 import json
 import os
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Event
+from contextlib import contextmanager
 
 import boto3
-import httpx
-from botocore.exceptions import ClientError
 from dotenv import load_dotenv
-from pdf2image import convert_from_path
+from pdf2image import convert_from_path, pdfinfo_from_path
 from PIL import Image
 from tqdm import tqdm
 
+from book_store import head_etag, is_book_key, publish_book, validate_book, validate_page
+from ocr_glyphs import correct_glyphs, glyph_font
+from ocr_layout import repair_layout
+from vision import PageError, VisionConfigurationError, ocr_page
+
 load_dotenv()
+DEFAULT_CACHE = Path(__file__).resolve().parent / "cache"
 
-VISION_API_URL = "https://vision.googleapis.com/v1/images:annotate"
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def get_env(key: str) -> str:
     val = os.getenv(key)
     if not val:
-        print(f"[error] Missing environment variable: {key}", file=sys.stderr)
-        sys.exit(1)
+        raise RuntimeError(f"Missing environment variable: {key}")
     return val
 
-
-def vertices_to_bbox(vertices: list[dict]) -> dict:
-    """Convert Vision API vertices list to {x, y, w, h}."""
-    xs = [v.get("x", 0) for v in vertices]
-    ys = [v.get("y", 0) for v in vertices]
-    x, y = min(xs), min(ys)
-    return {"x": x, "y": y, "w": max(xs) - x, "h": max(ys) - y}
-
-
-def image_to_base64(image_path: Path) -> str:
-    with open(image_path, "rb") as f:
-        return base64.b64encode(f.read()).decode("utf-8")
-
-
-# ---------------------------------------------------------------------------
-# Vision API
-# ---------------------------------------------------------------------------
-
-def ocr_page(image_path: Path, api_key: str) -> dict | None:
-    """Send a page image to Cloud Vision and return parsed page data, or None on failure."""
-    content = image_to_base64(image_path)
-    payload = {
-        "requests": [
-            {
-                "image": {"content": content},
-                "features": [{"type": "DOCUMENT_TEXT_DETECTION"}],
-            }
-        ]
-    }
-
-    try:
-        response = httpx.post(
-            VISION_API_URL,
-            params={"key": api_key},
-            json=payload,
-            timeout=60,
-        )
-        response.raise_for_status()
-    except httpx.HTTPError as e:
-        print(f"\n[warn] Vision API request failed: {e}", file=sys.stderr)
-        return None
-
-    data = response.json()
-    annotation = data.get("responses", [{}])[0]
-
-    if "error" in annotation:
-        print(f"\n[warn] Vision API error: {annotation['error']}", file=sys.stderr)
-        return None
-
-    full_text_annotation = annotation.get("fullTextAnnotation", {})
-    full_text = full_text_annotation.get("text", "")
-
-    with Image.open(image_path) as img:
-        width, height = img.size
-
-    blocks = []
-    for page in full_text_annotation.get("pages", []):
-        for block in page.get("blocks", []):
-            block_text_parts = []
-            paragraphs = []
-
-            for para in block.get("paragraphs", []):
-                para_text_parts = []
-                words = []
-
-                for word in para.get("words", []):
-                    word_text = "".join(
-                        sym.get("text", "") for sym in word.get("symbols", [])
-                    )
-                    word_verts = word.get("boundingBox", {}).get("vertices", [])
-                    words.append({
-                        "text": word_text,
-                        "bounding_box": vertices_to_bbox(word_verts),
-                    })
-                    para_text_parts.append(word_text)
-
-                para_text = "".join(para_text_parts)
-                para_verts = para.get("boundingBox", {}).get("vertices", [])
-                paragraphs.append({
-                    "text": para_text,
-                    "bounding_box": vertices_to_bbox(para_verts),
-                    "words": words,
-                })
-                block_text_parts.append(para_text)
-
-            block_text = "".join(block_text_parts)
-            block_verts = block.get("boundingBox", {}).get("vertices", [])
-            blocks.append({
-                "text": block_text,
-                "bounding_box": vertices_to_bbox(block_verts),
-                "paragraphs": paragraphs,
-            })
-
-    return {
-        "width": width,
-        "height": height,
-        "full_text": full_text,
-        "blocks": blocks,
-    }
-
-
-# ---------------------------------------------------------------------------
-# R2 / S3
-# ---------------------------------------------------------------------------
 
 def make_r2_client():
     account_id = get_env("R2_ACCOUNT_ID")
@@ -151,121 +45,274 @@ def make_r2_client():
 
 
 def r2_object_exists(client, bucket: str, key: str) -> bool:
-    try:
-        client.head_object(Bucket=bucket, Key=key)
-        return True
-    except ClientError as e:
-        if e.response["Error"]["Code"] == "404":
-            return False
-        raise
+    return head_etag(client, bucket, key) is not None
 
 
 def upload_to_r2(client, bucket: str, key: str, data: bytes) -> None:
-    client.put_object(
-        Bucket=bucket,
-        Key=key,
-        Body=data,
-        ContentType="application/json",
-    )
-
-
-# ---------------------------------------------------------------------------
-# Main pipeline
-# ---------------------------------------------------------------------------
-
-def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool) -> None:
-    if not pdf_path.exists():
-        print(f"[error] PDF not found: {pdf_path}", file=sys.stderr)
-        sys.exit(1)
-
-    api_key = get_env("GOOGLE_VISION_API_KEY")
-    bucket = get_env("R2_BUCKET_NAME")
-    public_base = get_env("R2_PUBLIC_URL").rstrip("/")
-
-    filename = pdf_path.stem
-    r2_key = f"{filename}.json"
-    local_json_path = output_dir / "ocr" / f"{filename}.json"
-    pages_dir = output_dir / "pages" / filename
-
-    r2 = make_r2_client()
-
-    # --- Check if already uploaded ---
-    if not force and r2_object_exists(r2, bucket, r2_key):
-        print(f"[skip] Already in R2: {public_base}/{r2_key}")
+    """Keep the original upload API for dictionary and metadata-only callers."""
+    if is_book_key(key):
+        # A caller with no original ETag may add metadata, but must not
+        # overwrite newer text, positions or a different edition in R2.
+        publish_book(client, bucket, key, data, expected_etag=head_etag(client, bucket, key),
+                     require_same_ocr=True)
         return
-
-    # --- Load from local cache if available ---
-    if not force and local_json_path.exists():
-        print(f"[cache] Using local OCR cache: {local_json_path}")
-        json_bytes = local_json_path.read_bytes()
-    else:
-        # --- Extract pages ---
-        pages_dir.mkdir(parents=True, exist_ok=True)
-        print(f"[pdf] Extracting pages at {dpi} DPI...")
-        pdf_pages = convert_from_path(str(pdf_path), dpi=dpi)
-        page_count = len(pdf_pages)
-        print(f"[pdf] {page_count} pages found.")
-
-        # Save page images
-        page_paths: list[Path] = []
-        for i, img in enumerate(tqdm(pdf_pages, desc="Saving pages")):
-            page_path = pages_dir / f"page_{i:03d}.jpg"
-            if not page_path.exists():
-                img.save(page_path, "JPEG", quality=90)
-            page_paths.append(page_path)
-
-        # --- Run OCR ---
-        page_results = []
-        for i, page_path in enumerate(tqdm(page_paths, desc="Running OCR")):
-            result = ocr_page(page_path, api_key)
-            if result is not None:
-                result["page_index"] = i
-            page_results.append(result)
-
-        # --- Bundle JSON ---
-        output = {
-            "filename": filename,
-            "page_count": page_count,
-            "dpi": dpi,
-            "pages": page_results,
-        }
-        json_bytes = json.dumps(output, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-        # Save local cache
-        local_json_path.parent.mkdir(parents=True, exist_ok=True)
-        local_json_path.write_bytes(json_bytes)
-        print(f"[cache] Saved local JSON: {local_json_path}")
-
-    # --- Upload to R2 ---
-    print(f"[r2] Uploading {r2_key} ({len(json_bytes) / 1024:.1f} KB)...")
-    try:
-        upload_to_r2(r2, bucket, r2_key, json_bytes)
-        print(f"[done] {public_base}/{r2_key}")
-    except Exception as e:
-        print(f"[error] R2 upload failed: {e}", file=sys.stderr)
-        print(f"[info] Local cache preserved at: {local_json_path}")
+    options = {"IfNoneMatch": "*"} if key.startswith("backups/") else {}
+    client.put_object(Bucket=bucket, Key=key, Body=data, ContentType="application/json", **options)
 
 
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
+@contextmanager
+def atomic_output(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        tmp = Path(directory) / path.name
+        yield tmp
+        tmp.replace(path)
+
+
+def atomic_write(path: Path, data: bytes):
+    with atomic_output(path) as tmp:
+        tmp.write_bytes(data)
+
+
+def encode(data):
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+def pdf_digest(path):
+    with path.open("rb") as file:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def _pdf_identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def render_page(pdf_path, dpi, index, path, identity):
+    # A replaced PDF must never populate checkpoints under the previous fingerprint.
+    if _pdf_identity(pdf_path) != identity:
+        raise PageError("PDF changed during processing")
+    images = convert_from_path(str(pdf_path), dpi=dpi, first_page=index + 1, last_page=index + 1)
+    if len(images) != 1:
+        raise PageError(f"Cannot render PDF page {index + 1}")
+    with images[0] as image, atomic_output(path) as tmp:
+        if _pdf_identity(pdf_path) != identity:
+            raise PageError("PDF changed during processing")
+        image.save(tmp, "JPEG", quality=90)
+
+
+def _checkpoint(path, index):
+    if path.is_file():
+        try:
+            page = json.loads(path.read_bytes())
+            validate_page(page, index)
+            if page.get("page_index") == index:
+                return page
+        except (ValueError, UnicodeDecodeError):
+            pass  # A damaged checkpoint affects only its own page.
+    return None
+
+
+def _page_job(pdf_path, dpi, directory, index, source, force, stop, font, allow_vision, identity):
+    if stop.is_set():
+        return None
+    stem = directory / f"page_{index:04d}"
+    image = stem.with_suffix(".jpg")
+    checkpoint = stem.with_suffix(".json")
+    page = source
+    if page is None and not force:
+        page = _checkpoint(checkpoint, index)
+    if page is None:
+        if not allow_vision:
+            raise PageError("No OCR available for offline review")
+        api_key = os.getenv("GOOGLE_VISION_API_KEY")
+        if not api_key:
+            stop.set()
+            raise VisionConfigurationError("Missing GOOGLE_VISION_API_KEY")
+        render_page(pdf_path, dpi, index, image, identity)
+        if stop.is_set():
+            return None
+        try:
+            page = ocr_page(image, api_key)
+        except VisionConfigurationError:
+            stop.set()
+            raise
+        if not page:
+            raise PageError("No OCR response")
+        page["page_index"] = index
+        validate_page(page, index)
+        # Keep raw symbol positions and confidence here, outside the hosted file.
+        atomic_write(checkpoint, encode(page))
+
+    validate_page(page, index)
+    layout = repair_layout(page)
+    # Older exports lack symbol evidence. Only the automatic character pair
+    # needs a new image in that case, avoiding a full-book rendering pass.
+    if font and ("靴" in page["full_text"] or "鞄" in page["full_text"]):
+        if source is not None or not image.is_file():
+            render_page(pdf_path, dpi, index, image, identity)
+        with Image.open(image) as img:
+            if img.size != (page["width"], page["height"]):
+                raise PageError("PDF dimensions differ from the OCR export")
+    if source is None and not image.is_file() and font:
+        render_page(pdf_path, dpi, index, image, identity)
+    glyphs = correct_glyphs(page, image, font_path=font)
+    validate_page(page, index)
+    return page, {"page": index + 1, "recovered": source is None,
+                  **layout, "glyphs": glyphs, "blank": not page["full_text"].strip()}
+
+
+def _check_source(book, name, count, sha):
+    if (book.get("filename") != name or book.get("page_count") != count
+            or not isinstance(book.get("pages"), list) or len(book["pages"]) != count):
+        raise ValueError("PDF and OCR filenames or page counts differ")
+    if book.get("source_sha256", sha) != sha:
+        raise ValueError("OCR belongs to a different PDF. Use the matching edition.")
+
+
+def process_book(pdf_path, dpi, output_dir, *, source=None, workers=4, force=False,
+                 allow_vision=True, previous_revision=0, font_path=None):
+    """Return complete checked OCR or fail with a resumable, local page report."""
+    pdf_path, output_dir = Path(pdf_path), Path(output_dir)
+    key = pdf_path.stem + ".json"
+    if not is_book_key(key) or dpi <= 0 or workers < 1:
+        raise ValueError("Expected a book filename, positive DPI and at least one worker")
+    identity = _pdf_identity(pdf_path)
+    count = int(pdfinfo_from_path(str(pdf_path))["Pages"])
+    if count < 1:
+        raise ValueError("No PDF pages")
+    digest = pdf_digest(pdf_path)
+    if source is not None:
+        _check_source(source, pdf_path.stem, count, digest)
+        dpi = source.get("dpi", dpi)
+        if type(dpi) is not int or dpi <= 0:
+            raise ValueError("Invalid OCR DPI")
+        previous_revision = source.get("ocr_revision", 0)
+    pages = list(source["pages"]) if source else [None] * count
+    directory = output_dir / "checkpoints" / pdf_path.stem / f"{digest}-{dpi}"
+    if force:
+        directory = directory / "forced"
+    report_file = output_dir / "reports" / key
+    font_path = font_path or os.getenv("OCR_JAPANESE_FONT")
+    font = glyph_font(font_path)
+    if font_path and not font:
+        raise ValueError("Cannot read the configured Japanese font")
+    stop = Event()
+    report = {"filename": pdf_path.stem, "page_count": count, "source_sha256": digest,
+              "dpi": dpi, "glyph_font": font.name if font else None, "pages": [], "failures": []}
+    if not font:
+        print("[warning] No Japanese print font. Visual glyph correction disabled.", file=sys.stderr)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_page_job, pdf_path, dpi, directory, index, page, force,
+                               stop, font, allow_vision, identity): index for index, page in enumerate(pages)}
+        try:
+            for future in tqdm(as_completed(futures), total=count, desc=pdf_path.stem):
+                i = futures[future]
+                try:
+                    result = future.result()
+                    if result is None:
+                        continue
+                    pages[i], stats = result
+                    report["pages"].append(stats)
+                except VisionConfigurationError as exc:
+                    report["failures"].append({"page": i + 1, "error": str(exc)})
+                    raise
+                except (PageError, ValueError, OSError) as exc:
+                    report["failures"].append({"page": i + 1, "error": str(exc)})
+        finally:
+            stop.set()
+            report["pages"].sort(key=lambda p: p["page"])
+            report["failures"].sort(key=lambda p: p["page"])
+            atomic_write(report_file, encode(report))
+
+    if report["failures"]:
+        indices = [row["page"] for row in report["failures"]]
+        raise PageError(f"Unresolved pages {indices}. Check {report_file} and rerun to resume.")
+    if len(report["pages"]) != count or _pdf_identity(pdf_path) != identity:
+        raise PageError("Incomplete scan or PDF changed during processing")
+    rows = report["pages"]
+    removed = sum(row["removed"] for row in rows)
+    reordered = sum(row["reordered"] for row in rows)
+    changed = sum(hit["changed"] for row in rows for hit in row["glyphs"])
+    review = sum(len(row["glyphs"]) for row in rows) - changed
+    print(f"[quality] {removed} duplicate boxes, {reordered} reordered, {changed} glyphs corrected, "
+          f"{review} for review. Report: {report_file}")
+    modified = removed or reordered or changed or any(row["recovered"] for row in rows)
+    result = dict(source or {}, filename=pdf_path.stem, page_count=count, dpi=dpi,
+                  pages=pages, source_sha256=digest, ocr_revision=previous_revision + int(bool(modified)))
+    validate_book(result, key)
+    return result
+
+
+def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, workers: int = 4,
+                 *, repair_existing=False, local_only=False, review_json=None):
+    """Default to skipping published books. Repair against the live version, never a stale export."""
+    key = pdf_path.stem + ".json"
+    if not pdf_path.is_file() or not is_book_key(key):
+        raise ValueError(f"Invalid PDF or reserved book filename: {pdf_path}")
+    if sum(map(bool, (force, repair_existing, review_json))) > 1:
+        raise ValueError("Choose only one of --force, --repair-existing or --review-json")
+    local_path = output_dir / ("review" if review_json else "ocr") / key
+    source = None
+    etag = None
+    if review_json:
+        if local_path.resolve() == review_json.resolve():
+            raise ValueError("Choose a separate output directory for the review")
+        source = json.loads(review_json.read_bytes())
+    elif not local_only or repair_existing:
+        client, bucket = make_r2_client(), get_env("R2_BUCKET_NAME")
+        etag = head_etag(client, bucket, key)
+        if etag is not None:
+            if not (force or repair_existing):
+                print(f"[skip] Already published: {key}")
+                return
+            source = json.loads(client.get_object(Bucket=bucket, Key=key, IfMatch=etag)["Body"].read())
+            if force and source.get("sense_reranker"):
+                raise ValueError("A rescan would lose existing predictions. Use --repair-existing instead.")
+        elif repair_existing:
+            raise ValueError(f"Cannot repair missing R2 object {key}")
+    if source is None and local_path.is_file() and not force:
+        cached = json.loads(local_path.read_bytes())
+        if cached.get("source_sha256") == pdf_digest(pdf_path) and cached.get("dpi") == dpi:
+            source = cached
+        elif not cached.get("source_sha256"):
+            raise ValueError("Unverified legacy cache. Use --review-json, --repair-existing or --force.")
+    revision = source.get("ocr_revision", 0) if source else 0
+    result = process_book(pdf_path, dpi, output_dir, source=None if force else source,
+                          workers=workers, force=force, previous_revision=revision,
+                          allow_vision=not review_json)
+    payload = encode(result)
+    atomic_write(local_path, payload)
+    if local_only or review_json:
+        print(f"[local] {local_path}")
+        return
+    if repair_existing and result["ocr_revision"] == revision:
+        print(f"[skip] No changes to {key}")
+        return
+    publish_book(client, bucket, key, payload, expected_etag=etag)
+    print(f"[done] Verified {key} in R2")
+
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Run OCR on a PDF and upload results to Cloudflare R2."
-    )
-    parser.add_argument("pdf_path", type=Path, help="Path to input PDF")
-    parser.add_argument("--dpi", type=int, default=150, help="DPI for page extraction (default: 150)")
-    parser.add_argument("--output-dir", type=Path, default=Path("./cache"), help="Local cache directory (default: ./cache)")
-    parser.add_argument("--force", action="store_true", help="Re-process even if already cached/uploaded")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("pdf_path", type=Path)
+    parser.add_argument("--dpi", type=int, default=150)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_CACHE)
+    parser.add_argument("--workers", type=int, default=4)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--force", action="store_true", help="Rescan the entire PDF")
+    mode.add_argument("--repair-existing", action="store_true",
+                      help="Check the live book, OCR only missing pages, then publish changes")
+    mode.add_argument("--review-json", type=Path, help="Offline check of a supplied export, no API calls or upload")
+    parser.add_argument("--local-only", action="store_true", help="Save locally without uploading")
     args = parser.parse_args()
-
-    run_pipeline(
-        pdf_path=args.pdf_path,
-        dpi=args.dpi,
-        output_dir=args.output_dir,
-        force=args.force,
-    )
+    try:
+        run_pipeline(**vars(args))
+    except (ValueError, RuntimeError, OSError) as err:
+        parser.exit(1, f"[error] {err}\n")
 
 
 if __name__ == "__main__":

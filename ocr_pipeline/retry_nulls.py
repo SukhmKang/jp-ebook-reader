@@ -1,121 +1,64 @@
 #!/usr/bin/env python3
-"""
-retry_nulls.py - Find pages with null OCR results in R2 and retry them.
-
-For each JSON in the R2 bucket:
-  1. Download and scan for null pages
-  2. Re-run OCR on those pages using cached images
-  3. Update the local JSON and re-upload to R2
-
-Requires page images to already be cached locally in:
-  {output_dir}/pages/{filename}/page_{index:03d}.jpg
-
-Usage:
-    python retry_nulls.py
-    python retry_nulls.py --output-dir ./cache
-"""
+"""Find root R2 books with missing OCR and repair them from their matching PDFs."""
 
 import argparse
 import json
-import os
 import sys
 from pathlib import Path
 
-import boto3
-from dotenv import load_dotenv
-from tqdm import tqdm
-
-from ocr_pipeline import get_env, make_r2_client, ocr_page, upload_to_r2
-
-load_dotenv()
+from book_store import is_book_key
+from ocr_pipeline import DEFAULT_CACHE, VisionConfigurationError, get_env, make_r2_client, run_pipeline
 
 
-def list_r2_keys(client, bucket: str) -> list[str]:
-    keys = []
+def list_r2_keys(client, bucket: str):
     paginator = client.get_paginator("list_objects_v2")
-    for page in paginator.paginate(Bucket=bucket):
+    for page in paginator.paginate(Bucket=bucket, Delimiter="/"):
         for obj in page.get("Contents", []):
-            if obj["Key"].endswith(".json"):
-                keys.append(obj["Key"])
-    return keys
+            if is_book_key(obj["Key"]):
+                yield obj["Key"]
 
 
-def download_json(client, bucket: str, key: str) -> dict:
-    response = client.get_object(Bucket=bucket, Key=key)
-    return json.loads(response["Body"].read().decode("utf-8"))
-
-
-def retry_book(client, bucket: str, key: str, output_dir: Path, api_key: str) -> None:
-    filename = key.removesuffix(".json")
-    pages_dir = output_dir / "pages" / filename
-    local_json_path = output_dir / "ocr" / f"{filename}.json"
-
-    print(f"\n[{filename}] Downloading from R2...")
-    data = download_json(client, bucket, key)
-
-    pages = data.get("pages", [])
-    null_indices = [i for i, p in enumerate(pages) if p is None]
-
-    if not null_indices:
-        print(f"  No null pages — skipping.")
-        return
-
-    print(f"  {len(null_indices)} null page(s): {null_indices}")
-
-    if not pages_dir.exists():
-        print(f"  [warn] Page image cache not found at {pages_dir} — cannot retry.", file=sys.stderr)
-        return
-
-    retried = 0
-    for i in tqdm(null_indices, desc="  Retrying"):
-        page_path = pages_dir / f"page_{i:03d}.jpg"
-        if not page_path.exists():
-            print(f"  [warn] page_{i:03d}.jpg not found, skipping.")
-            continue
-
-        result = ocr_page(page_path, api_key)
-        if result is not None:
-            result["page_index"] = i
-            pages[i] = result
-            retried += 1
-        else:
-            print(f"  [warn] page {i} still failed.")
-
-    if retried == 0:
-        print(f"  No pages recovered.")
-        return
-
-    print(f"  Recovered {retried}/{len(null_indices)} pages. Saving and uploading...")
-    data["pages"] = pages
-    json_bytes = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
-
-    local_json_path.parent.mkdir(parents=True, exist_ok=True)
-    local_json_path.write_bytes(json_bytes)
-
-    upload_to_r2(client, bucket, key, json_bytes)
-    public_base = get_env("R2_PUBLIC_URL").rstrip("/")
-    print(f"  [done] {public_base}/{key}")
+def missing_pages(client, bucket, key):
+    data = json.loads(client.get_object(Bucket=bucket, Key=key)["Body"].read())
+    if not isinstance(data, dict) or "pages" not in data:
+        return []
+    if (data.get("filename") != key[:-5] or not isinstance(data["pages"], list)
+            or len(data["pages"]) != data.get("page_count")):
+        raise ValueError("OCR filename or page count mismatch")
+    return [index + 1 for index, page in enumerate(data["pages"]) if page is None]
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Retry null OCR pages across all books in R2.")
-    parser.add_argument("--output-dir", type=Path, default=Path("./cache"))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_CACHE)
+    parser.add_argument("--pdf-dir", type=Path, default=Path(__file__).resolve().parents[1] / "pdfs")
+    parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--dpi", type=int, default=150, help="Fallback DPI for legacy OCR exports")
+    parser.add_argument("--local-only", action="store_true", help="Save repairs without uploading")
     args = parser.parse_args()
 
-    api_key = get_env("GOOGLE_VISION_API_KEY")
-    bucket = get_env("R2_BUCKET_NAME")
-
-    r2 = make_r2_client()
-
-    print("Listing R2 bucket...")
-    keys = list_r2_keys(r2, bucket)
-    print(f"Found {len(keys)} book(s).")
-
-    for key in keys:
+    client, bucket = make_r2_client(), get_env("R2_BUCKET_NAME")
+    failures = []
+    for key in list_r2_keys(client, bucket):
         try:
-            retry_book(r2, bucket, key, args.output_dir, api_key)
-        except Exception as e:
-            print(f"  [error] {key}: {e}", file=sys.stderr)
+            missing = missing_pages(client, bucket, key)
+            if not missing:
+                continue
+            pdf = args.pdf_dir / (key[:-5] + ".pdf")
+            if not pdf.is_file():
+                raise FileNotFoundError(f"Missing matching PDF {pdf}")
+            print(f"[retry] {key} pages {missing}")
+            # Re-read the current object in run_pipeline and bind the upload to
+            # its ETag. The scan above only selects the books to process.
+            run_pipeline(pdf_path=pdf, dpi=args.dpi, output_dir=args.output_dir, force=False,
+                         workers=args.workers, repair_existing=True, local_only=args.local_only)
+        except VisionConfigurationError as error:
+            parser.exit(1, f"[stop] {error}\n")
+        except Exception as error:
+            failures.append(key)
+            print(f"[error] {key}: {error}", file=sys.stderr)
+    if failures:
+        parser.exit(1, f"Failed books: {', '.join(failures)}\n")
 
 
 if __name__ == "__main__":
