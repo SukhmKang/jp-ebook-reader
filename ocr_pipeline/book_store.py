@@ -4,9 +4,15 @@ import base64
 import hashlib
 import json
 import re
+import unicodedata
 from itertools import zip_longest
 
 from botocore.exceptions import ClientError
+
+import jev
+
+
+JEV_LOOKUP_VERSION = 3
 
 
 def is_book_key(key: str) -> bool:
@@ -19,6 +25,28 @@ def is_book_key(key: str) -> bool:
 
 def _integer(value, minimum=0):
     return type(value) is int and minimum <= value <= 2**53 - 1
+
+
+def _validate_annotations(paragraph, width, height, index):
+    # JS addresses use UTF-16 code units even for supplementary kanji.
+    annotations = paragraph["ruby"]
+    if not isinstance(annotations, list):
+        raise ValueError(f"Invalid ruby list on page {index + 1}")
+    encoded = paragraph["text"].encode("utf-16-le")
+    cursor = 0
+    for item in annotations:
+        if not isinstance(item, dict) or not isinstance(item.get("bounding_box"), dict):
+            raise ValueError(f"Invalid ruby on page {index + 1}")
+        start, end, base, kana, score = (item.get(k) for k in ("start", "end", "base", "text", "confidence"))
+        x, y, w, h = (item["bounding_box"].get(k) for k in ("x", "y", "w", "h"))
+        if not (_integer(start, cursor) and _integer(end, start+1) and 2*end <= len(encoded)
+                and isinstance(base, str) and base.encode("utf-16-le") == encoded[2*start:2*end]
+                and isinstance(kana, str) and re.fullmatch("[ぁ-ゖァ-ヺゝゞヽヾー]+", unicodedata.normalize("NFKC", kana))
+                and type(score) in (float, int) and 0 <= score <= 1
+                and _integer(x) and _integer(y) and _integer(w, 1) and _integer(h, 1)
+                and x+w <= width and y+h <= height):
+            raise ValueError(f"Invalid ruby annotation on page {index + 1}")
+        cursor = end
 
 
 def validate_page(page: dict, index: int) -> None:
@@ -53,6 +81,8 @@ def validate_page(page: dict, index: int) -> None:
                 texts.append(word["text"])
             if paragraph.get("text") != "".join(texts):
                 raise ValueError(f"Paragraph and word text differ on page {index + 1}")
+            if "ruby" in paragraph:
+                _validate_annotations(paragraph, width, height, index)
             paragraphs.append(paragraph["text"])
         if "text" in block and block["text"] != "".join(paragraphs[first_paragraph:]):
             raise ValueError(f"Block and paragraph text differ on page {index + 1}")
@@ -67,7 +97,67 @@ def _version(book):
         return 0
     if not isinstance(metadata, dict) or not _integer(metadata.get("lookupVersion", 0)):
         raise ValueError("Invalid lookup version")
+    if not _integer(metadata.get("revision", 0)):
+        raise ValueError("Invalid sense revision")
     return metadata.get("lookupVersion", 0)
+
+
+def _decisions(book):
+    for page in book["pages"]:
+        if not page:
+            continue
+        for block in page["blocks"]:
+            for paragraph in block["paragraphs"]:
+                for word in paragraph["words"]:
+                    if word.get("sense_ranking") is not None:
+                        yield word["sense_ranking"]
+                    if "sense_rankings" not in word:
+                        continue
+                    # In-box keys are JS string offsets. Zero is reserved for
+                    # the primary decision and a surrogate pair is indivisible.
+                    inside = word["sense_rankings"]
+                    starts = set()
+                    units = 0
+                    for char in word["text"]:
+                        if units:
+                            starts.add(str(units))
+                        units += 2 if ord(char) > 0xffff else 1
+                    if not isinstance(inside, dict) or not starts.issuperset(inside):
+                        raise ValueError("Invalid in-box Jev decision offset")
+                    yield from inside.values()
+
+
+def count_decisions(book):
+    """Count stored decisions, including explicit abstentions and starts inside a word."""
+    return sum(1 for _ in _decisions(book))
+
+
+def _validate_jev(book, key):
+    meta = book["sense_reranker"]
+    digest = meta.get("dictionarySha256")
+    if (meta.get("model") != jev.MODEL or meta.get("modelRevision") != jev.MODEL_REVISION
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not _integer(meta.get("revision"), 1) or not _integer(meta.get("occurrenceCount"))):
+        raise ValueError(f"Invalid Jev metadata for {key}")
+    count = 0
+    for rank in _decisions(book):
+        if not isinstance(rank, dict) or set(rank) != {"lookupVersion", "key", "target", "id", "score", "second"}:
+            raise ValueError(f"Malformed Jev decision in {key}")
+        sense, target = rank["id"], rank["target"]
+        score, second = rank["score"], rank["second"]
+        # The target may span boxes and reflect the reader's in-memory OCR
+        # repairs. The reader checks its exact text and context against key.
+        if (not _integer(rank["lookupVersion"]) or rank["lookupVersion"] != JEV_LOOKUP_VERSION
+                or not isinstance(rank["key"], str) or not re.fullmatch(r"[0-9a-f]{16}", rank["key"])
+                or not isinstance(target, str) or not target.strip()
+                or sense is not None and (not isinstance(sense, str) or not sense.strip())
+                or type(score) not in (int, float) or type(second) not in (int, float)
+                or not 0 <= second <= score <= 1 or score + second > 1.00001
+                or score + jev.MAX_CANDIDATES * second < 0.99999):
+            raise ValueError(f"Invalid Jev decision in {key}")
+        count += 1
+    if count != meta["occurrenceCount"]:
+        raise ValueError(f"Jev decision count mismatch for {key}")
 
 
 def validate_book(book: dict, key: str) -> None:
@@ -79,9 +169,15 @@ def validate_book(book: dict, key: str) -> None:
         raise ValueError(f"Invalid page count for {key}")
     if not _integer(book.get("ocr_revision", 0)):
         raise ValueError(f"Invalid OCR revision for {key}")
-    _version(book)
+    version = _version(book)
+    if version > JEV_LOOKUP_VERSION:
+        raise ValueError(f"Unsupported lookup version for {key}")
     for index, page in enumerate(pages):
         validate_page(page, index)
+    if version == JEV_LOOKUP_VERSION:
+        _validate_jev(book, key)
+    elif (book.get("sense_reranker") or {}).get("model") == jev.MODEL:
+        raise ValueError(f"Missing Jev lookup version for {key}")
 
 
 def head_etag(client, bucket: str, key: str) -> str | None:
@@ -109,9 +205,9 @@ def _same_source(first, second):
         for page in book["pages"]:
             yield page["width"], page["height"], page["full_text"], len(page["blocks"])
             for block in page["blocks"]:
-                yield len(block["paragraphs"])
+                yield len(block["paragraphs"]), block.get("manga", False)
                 for para in block["paragraphs"]:
-                    yield para["text"], len(para["words"])
+                    yield para["text"], len(para["words"]), para.get("ruby", [])
                     for word in para["words"]:
                         yield word["text"], word["bounding_box"]
 
@@ -126,6 +222,9 @@ def _check_replacement(old, new, key):
         raise ValueError(f"Cannot replace a different book or edition at {key}")
     if new.get("ocr_revision", 0) < old.get("ocr_revision", 0) or _version(new) < _version(old):
         raise ValueError(f"An older revision cannot replace {key}")
+    if (_version(old) == _version(new) and (old.get("sense_reranker") or {}).get("revision", 0)
+            > (new.get("sense_reranker") or {}).get("revision", 0)):
+        raise ValueError(f"An older sense revision cannot replace {key}")
     for index, (prior, page) in enumerate(zip(old["pages"], new["pages"])):
         if prior and prior.get("full_text", "").strip() and not page["full_text"].strip():
             raise ValueError(f"Refusing to erase text from page {index + 1} of {key}")

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { forgetPdf, importBook, useBookList } from '../hooks/useBook'
 import { useDict } from '../hooks/useDict'
 import { deleteBook, getPage } from '../db'
+import { LOOKUP_VERSION } from '../utils/senseSelection'
 import { fetchOcrJson } from '../utils/r2'
 
 // Begin downloading on import so a reader can go offline before the first tap.
@@ -58,6 +59,7 @@ export default function Library({ onOpenBook }) {
         ocrRevision: ocrJson.ocrRevision,
         ocrModifiedAt: ocrJson.ocrModifiedAt,
         ocrCheckedAt: Date.now(),
+        ocrCheckedLookupVersion: LOOKUP_VERSION,
       }, ocrJson.pages, file, books.some((book) => book.id === filename))
       if (!stored) setError('OCR saved. Keep the PDF in Files to reopen this book after a reload.')
       setProgress(1)

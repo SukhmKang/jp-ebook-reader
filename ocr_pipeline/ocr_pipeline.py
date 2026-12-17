@@ -18,7 +18,8 @@ from pdf2image import convert_from_path, pdfinfo_from_path
 from PIL import Image
 from tqdm import tqdm
 
-from book_store import head_etag, is_book_key, publish_book, validate_book, validate_page
+from book_store import (JEV_LOOKUP_VERSION, count_decisions, head_etag, is_book_key,
+                        publish_book, validate_book, validate_page)
 from ocr_glyphs import correct_glyphs, glyph_font
 from ocr_layout import repair_layout
 from vision import PageError, VisionConfigurationError, ocr_page
@@ -243,18 +244,44 @@ def process_book(pdf_path, dpi, output_dir, *, source=None, workers=4, force=Fal
     modified = removed or reordered or changed or any(row["recovered"] for row in rows)
     result = dict(source or {}, filename=pdf_path.stem, page_count=count, dpi=dpi,
                   pages=pages, source_sha256=digest, ocr_revision=previous_revision + int(bool(modified)))
+    meta = result.get("sense_reranker") or {}
+    if meta.get("lookupVersion") == JEV_LOOKUP_VERSION:
+        result["sense_reranker"] = dict(meta, occurrenceCount=count_decisions(result))
     validate_book(result, key)
     return result
 
 
+def add_jev_options(parser):
+    parser.add_argument("--rerank-senses", action="store_true", help="Precompute senses via OpenRouter Jev")
+    parser.add_argument("--rerank-batch-size", type=int, default=24, metavar="1-64", choices=range(1, 65))
+    parser.add_argument("--budget-usd", type=float, help="Shared Jev budget for this run")
+
+
+def jev_options(parser, args):
+    limit = vars(args).pop("budget_usd")
+    if args.rerank_senses != (limit is not None):
+        parser.error("Use --rerank-senses together with --budget-usd")
+    if args.rerank_senses:
+        from sense_reranker import Budget
+        try:
+            args.jev_budget = Budget(limit)
+        except ValueError as err:
+            parser.error(str(err))
+
+
 def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, workers: int = 4,
-                 *, repair_existing=False, local_only=False, review_json=None):
+                 rerank_senses: bool = False, rerank_batch_size: int = 24, *,
+                 repair_existing=False, local_only=False, review_json=None, jev_budget=None):
     """Default to skipping published books. Repair against the live version, never a stale export."""
     key = pdf_path.stem + ".json"
     if not pdf_path.is_file() or not is_book_key(key):
         raise ValueError(f"Invalid PDF or reserved book filename: {pdf_path}")
     if sum(map(bool, (force, repair_existing, review_json))) > 1:
         raise ValueError("Choose only one of --force, --repair-existing or --review-json")
+    if review_json and rerank_senses:
+        raise ValueError("Offline review does not run the ranking model")
+    if rerank_senses and jev_budget is None:
+        raise ValueError("A Jev budget is required")
     local_path = output_dir / ("review" if review_json else "ocr") / key
     source = None
     etag = None
@@ -266,11 +293,11 @@ def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, worker
         client, bucket = make_r2_client(), get_env("R2_BUCKET_NAME")
         etag = head_etag(client, bucket, key)
         if etag is not None:
-            if not (force or repair_existing):
+            if not (force or repair_existing or rerank_senses):
                 print(f"[skip] Already published: {key}")
                 return
             source = json.loads(client.get_object(Bucket=bucket, Key=key, IfMatch=etag)["Body"].read())
-            if force and source.get("sense_reranker"):
+            if force and source.get("sense_reranker") and not rerank_senses:
                 raise ValueError("A rescan would lose existing predictions. Use --repair-existing instead.")
         elif repair_existing:
             raise ValueError(f"Cannot repair missing R2 object {key}")
@@ -284,12 +311,25 @@ def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, worker
     result = process_book(pdf_path, dpi, output_dir, source=None if force else source,
                           workers=workers, force=force, previous_revision=revision,
                           allow_vision=not review_json)
+    if force and source and source.get("sense_reranker") and rerank_senses:
+        # The new decision revision must outrank any previous Jev export.
+        result["sense_reranker"] = dict(source["sense_reranker"], occurrenceCount=0)
     payload = encode(result)
+    if rerank_senses:
+        from sense_reranker import enrich_ocr_json
+
+        with tempfile.TemporaryDirectory() as temp:
+            staged = Path(temp) / key
+            staged.write_bytes(payload)
+            enrich_ocr_json(staged, budget=jev_budget, batch_size=rerank_batch_size,
+                            cache_dir=output_dir / "jev")
+            payload = staged.read_bytes()
+            validate_book(json.loads(payload), key)
     atomic_write(local_path, payload)
     if local_only or review_json:
         print(f"[local] {local_path}")
         return
-    if repair_existing and result["ocr_revision"] == revision:
+    if repair_existing and not rerank_senses and result["ocr_revision"] == revision:
         print(f"[skip] No changes to {key}")
         return
     publish_book(client, bucket, key, payload, expected_etag=etag)
@@ -308,7 +348,9 @@ def main():
                       help="Check the live book, OCR only missing pages, then publish changes")
     mode.add_argument("--review-json", type=Path, help="Offline check of a supplied export, no API calls or upload")
     parser.add_argument("--local-only", action="store_true", help="Save locally without uploading")
+    add_jev_options(parser)
     args = parser.parse_args()
+    jev_options(parser, args)
     try:
         run_pipeline(**vars(args))
     except (ValueError, RuntimeError, OSError) as err:

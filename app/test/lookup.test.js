@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { deinflect, entryMatchesConditions } from '../src/utils/deinflect.js'
-import { applySenseRanking, buildLookupResults, rankingMatchesLookup } from '../src/utils/lookup.js'
+import { buildLookupResults } from '../src/utils/readerLookup.js'
+import { selectSense, senseKey } from '../src/utils/senseSelection.js'
 
 function termsFor(source) {
   return new Set(deinflect(source).map(({ term }) => term))
@@ -86,31 +87,33 @@ test('contextual ranking moves a sense first without hiding other senses', () =>
       },
     ],
   }]
-  const ranked = applySenseRanking(results, {
-    senses: [
-      { id: 'one:2', score: 0.8 },
-      { id: 'two:1', score: 0.15 },
-      { id: 'one:1', score: 0.05 },
-    ],
-  })
-
+  const key = senseKey('dict', '頭', 0, '頭', ['one:1', 'one:2', 'two:1'])
+  const decision = { lookupVersion: 3, key, target: '頭', id: 'one:2', score: .8, second: .15 }
+  const { groups: ranked } = selectSense(results, null, decision, 'dict', '頭', 0)
   assert.deepEqual(ranked[0].entries.map(({ id }) => id), ['one', 'two'])
   assert.deepEqual(ranked[0].entries[0].meanings, ['leader', 'head'])
   assert.equal(ranked[0].entries[0].senses.length, 2)
   assert.equal(ranked[0].entries[0].contextualSenseId, 'one:2')
   assert.equal(ranked[0].entries[1].contextualSenseId, undefined)
-})
+  assert.deepEqual(results[0].entries[0].meanings, ['head', 'leader'])
 
-test('keeps old rankings only when their complete candidate set still matches', () => {
-  const dict = {
-    'や': [{ id: 'particle', headword: 'や', pos: ['prt'], senses: [{ id: 'particle:1' }] }],
-    'やがる': [{ id: 'nerve', headword: 'やがる', pos: ['v5r'], senses: [{ id: 'nerve:1' }] }],
+  for (const [dictionary, text, offset, changes] of [
+    ['dict', '頭', 0, { lookupVersion: 2 }],
+    ['old-dict', '頭', 0, {}],
+    ['dict', '頭に', 0, {}],
+    ['dict', '頭', 0, { target: '口' }],
+    ['dict', '頭', 0, { key: senseKey('dict', '頭', 0, '頭', ['one:1', 'one:2']) }],
+    ['dict', '頭', 0, { score: NaN }],
+    ['dict', '頭', 0, { id: 'invalid' }],
+  ]) {
+    const result = selectSense(results, null, { ...decision, ...changes }, dictionary, text, offset)
+    assert.equal(result.ranking, null)
+    assert.equal(result.groups[0].entries[0].contextualSenseId, undefined)
   }
-  const results = buildLookupResults(dict, 'やがったんだ', '助詞', 'や', 'や')
-  assert.equal(rankingMatchesLookup(results, {
-    dictionarySha256: 'sha', senses: [{ id: 'particle:1' }],
-  }, 'sha'), false)
-  assert.equal(rankingMatchesLookup(results, {
-    dictionarySha256: 'sha', senses: [{ id: 'nerve:1' }],
-  }, 'sha'), true)
+  for (const changes of [{ id: null }, { score: .59 }, { score: .61, second: .38 }]) {
+    const result = selectSense(results, null, { ...decision, ...changes }, 'dict', '頭', 0)
+    assert.equal(result.uncertain, true)
+    assert.equal(result.groups[0].entries[0].contextualSenseId, undefined)
+    assert.equal(result.groups[0].entries[0].meanings[0], 'head')
+  }
 })

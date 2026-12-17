@@ -7,7 +7,8 @@ import { loadPdfDoc, renderPdfPage } from '../utils/pdfToImages'
 import { fetchOcrJson } from '../utils/r2'
 import { readRepair } from '../utils/ocrRepair'
 import { applyOcrCorrections } from '../utils/ocrCorrections'
-import { canReplaceOcr, shouldRefreshOcr } from '../utils/offline'
+import { LOOKUP_VERSION } from '../utils/senseSelection'
+import { canReplaceOcr, needsLookupMigration, shouldRefreshOcr } from '../utils/offline'
 
 // Retain only file handles if a browser can't persist large PDFs. Destroy
 // decoded documents on close so opening other books doesn't accumulate workers.
@@ -129,17 +130,19 @@ function useOcr(book, pageCount, pdfFile) {
       const version = book.senseReranker?.lookupVersion ?? 0
       // Prefer the server timestamp so clock skew on the device won't
       // suppress updates. Older imports only recorded local timestamps.
-      const since = cached?.length === pageCount
+      const migrating = needsLookupMigration(book)
+      const since = !migrating && cached?.length === pageCount
         ? book.ocrModifiedAt ?? book.ocrCheckedAt ?? book.importedAt : 0
       const fresh = await fetchOcrJson(book.id, since)
       if (cancelled) return
       // Remember the last file examined even if no upgrade applies. This
       // keeps a republished, identical file from downloading every day.
       const updated = {
-        ...book, ocrCheckedAt: Date.now(),
+        ...book, ocrCheckedAt: Date.now(), ocrCheckedLookupVersion: LOOKUP_VERSION,
         ocrModifiedAt: fresh?.ocrModifiedAt ?? book.ocrModifiedAt,
       }
-      if (!canReplaceOcr(fresh, cached, pageCount, version, book.ocrRevision)) {
+      if (!canReplaceOcr(fresh, cached, pageCount, version, book.ocrRevision,
+        book.senseReranker?.revision, migrating)) {
         if (cached?.length === pageCount) await saveBook(updated)
         return
       }

@@ -1,3 +1,5 @@
+import { validatedRuby } from './furigana.js'
+
 // The repair file can be a complete OCR export or a sparse one with nulls
 // for pages the device already has. Never replace a populated OCR page.
 export function missingPage(pages, start, end) {
@@ -18,7 +20,8 @@ export function readRepair(data, bookId, pageCount, index) {
       (page.page_index != null && page.page_index !== index) ||
       typeof page.full_text !== 'string' ||
       !paragraphs.every(p => typeof p.text === 'string' && Array.isArray(p.words) &&
-        p.words.every(w => typeof w.text === 'string' && w.bounding_box?.w > 0 && w.bounding_box.h > 0))) {
+        p.words.every(w => typeof w.text === 'string' && w.bounding_box?.w > 0 && w.bounding_box.h > 0) &&
+        (p.ruby === undefined || validatedRuby(p, page)))) {
     throw new Error(`No usable OCR for page ${index + 1} in this file.`)
   }
   return page

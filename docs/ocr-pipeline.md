@@ -1,5 +1,7 @@
 # Japanese book OCR
 
+For manga, use the separate [manga reconstruction and review pipeline](manga-ocr.md) with the original OCR export. It produces local candidates and an offline review page.
+
 Run from the repository root with the Python dependencies in `ocr_pipeline/requirements.txt`, Poppler, and the existing `ocr_pipeline/.env` settings. The existing single-book and bulk commands now check and repair OCR automatically. These commands publish completed new books to R2 and skip existing keys.
 
 ```sh
@@ -22,7 +24,9 @@ venv/bin/python ocr_pipeline/ocr_pipeline.py pdfs/BOOK.pdf --repair-existing --l
 venv/bin/python ocr_pipeline/ocr_pipeline.py pdfs/BOOK.pdf --repair-existing
 ```
 
-Use `bulk_ocr_upload.py --repair-existing` for the collection or `ocr_pipeline/retry_nulls.py` for just the books with missing pages. Both accept `--local-only` to suppress uploads. Only `--review-json` guarantees no network use. Ordinary OCR commands leave sense prediction off. A full `--force` rescan ignores checkpoints and can incur a Vision charge for every page.
+Use `bulk_ocr_upload.py --repair-existing` for the collection or `ocr_pipeline/retry_nulls.py` for just the books with missing pages. Both accept `--local-only` to suppress uploads. Only `--review-json` guarantees no network use. A full `--force` rescan ignores checkpoints and can incur a Vision charge for every page.
+
+Ordinary OCR commands leave sense prediction off. The single-book and bulk commands accept `--rerank-senses --budget-usd 2` to prepare offline dictionary decisions with Jev. This sends passages to OpenRouter even with `--local-only`. For an existing OCR export use the [standalone estimator and scoring commands](sense-reranking.md) to avoid another scan.
 
 ## What gets checked
 
@@ -31,7 +35,7 @@ Use `bulk_ocr_upload.py --repair-existing` for the collection or `ocr_pipeline/r
 - The layout check removes duplicate scans only when both text and position agree. It moves out-of-order runs only inside a consistent, continuous vertical column.
 - The glyph check uses Vision symbol boxes when available. It compares actual printed ink with Japanese font samples. It automatically swaps 靴 and 鞄 only when there is a strong visual match and a wide margin. Other supported character pairs can appear as review suggestions. On macOS the default font is Hiragino Mincho ProN. Set `OCR_JAPANESE_FONT` to a Japanese font file to override it. Without a usable font the image check abstains.
 - Local reports in `ocr_pipeline/cache/reports/BOOK.json` include one-based PDF page numbers, missing pages, blank pages, box counts and individual glyph findings. Check these reports if a scan has unusually many blanks. Raw symbol data stays in local checkpoints.
-- Publication validates all pages, backs up the exact prior R2 bytes under `backups/ocr/<sha256>/BOOK.json`, checks the prior object version and verifies the saved bytes. A failed write or a concurrent change stops the command. `ocr_revision` advances independently from the existing version 2 sense rankings.
+- Publication validates all pages, backs up the exact prior R2 bytes under `backups/ocr/<sha256>/BOOK.json`, checks the prior object version and verifies the saved bytes. A failed write or a concurrent change stops the command. `ocr_revision` advances independently from the version and revision of dictionary decisions.
 
 ## Regression checks
 

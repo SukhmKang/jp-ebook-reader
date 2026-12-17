@@ -1,3 +1,5 @@
+import { LOOKUP_VERSION } from './senseSelection.js'
+
 // Verified against the page images. Match a phrase on a specific PDF page
 // (1-based) since both sides of a recognition error can be real words.
 // Keep replacements the same length so the existing word boxes still fit.
@@ -119,7 +121,10 @@ function correctPage(page, fixes) {
           words.push(word)
         } else {
           for (let j = 0; j < word.text.length; j++) edits.set(offset + pos + j, text[j] ?? '')
-          if (text) words.push({ ...word, text, sense_ranking: null })
+          // New scores were generated from the same corrected view. The
+          // popup checks their passage, position and candidates again.
+          if (text) words.push({ ...word, text,
+            sense_ranking: word.sense_ranking?.lookupVersion === LOOKUP_VERSION ? word.sense_ranking : null })
         }
         pos += word.text.length
       }
@@ -129,10 +134,22 @@ function correctPage(page, fixes) {
       pos = 0
       for (const [i, word] of words.entries()) {
         const target = word.sense_ranking?.target
-        if (target && !text.startsWith(target, pos)) words[i] = { ...word, sense_ranking: null }
+        if (target && word.sense_ranking.lookupVersion !== LOOKUP_VERSION && !text.startsWith(target, pos)) {
+          words[i] = { ...word, sense_ranking: null }
+        }
         pos += word.text.length
       }
-      return { ...para, words, text }
+      const updated = { ...para, words, text }
+      if (Array.isArray(para.ruby)) {
+        // A repeated run may have been removed *before* an annotation.
+        // Discard any reading whose own base was changed by the repair.
+        const cuts = [...edits].filter(([i, ch]) => i >= offset && !ch).map(([i]) => i - offset)
+        const rebase = n => n - cuts.filter(i => i < n).length
+        updated.ruby = para.ruby.map(item => ({
+          ...item, start: rebase(item.start), end: rebase(item.end),
+        })).filter(item => text.slice(item.start, item.end) === item.base)
+      }
+      return updated
     })
     if (edits.size === before) return block
     const updated = { ...block, paragraphs }

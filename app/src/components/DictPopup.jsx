@@ -43,6 +43,9 @@ function Definitions({ match }) {
   const entries = match.groups.flatMap(({ term, entries }) => entries.map(entry => ({ term, entry })))
   return (
     <>
+      {match.uncertain && (
+        <p className="pt-2 text-xs text-[var(--paper-dim)]">No clear match in context. Compare the meanings below.</p>
+      )}
       {match.name && (
         <p className="text-sm pt-2 text-[#f0b487]">
           {match.name.text} {match.name.reading} · likely a name
@@ -121,7 +124,7 @@ function Explain({ tap, storyContext }) {
 }
 
 export default function DictPopup({ tap, storyContext, onClose }) {
-  const { tokenizer } = useKuromoji()
+  const { tokenizer, failed: tokenizerFailed, retry: retryTokenizer } = useKuromoji()
   const { lookup, ready, error, retry } = useDict()
   const [target, setTarget] = useState(tap)
   const [selection, setSelection] = useState(null)
@@ -130,8 +133,11 @@ export default function DictPopup({ tap, storyContext, onClose }) {
   const bodyRef = useRef(null)
   const results = useMemo(() => lookup(tokenizer, target), [lookup, tokenizer, target])
   const match = results.find(r => r.span === selection) ?? results[0]
-  const span = match?.span ?? target.text
-  const start = match?.offset ?? target.charOffset
+  const at = target.hitOffset ?? target.charOffset
+  const annotation = target.ruby?.find(r => r.start <= at && at < r.end)
+  const span = match?.span ?? annotation?.base ?? target.text
+  const start = match?.offset ?? annotation?.start ?? target.charOffset
+  const printed = target.ruby?.filter(r => r.start < start + span.length && r.end > start)
   const text = target.paraText
   const left = Array.from(text.slice(0, start))
   const right = Array.from(text.slice(start))
@@ -220,6 +226,18 @@ export default function DictPopup({ tap, storyContext, onClose }) {
           )}
         </div>
         <div ref={bodyRef} className="px-4 pb-4 overflow-y-auto overscroll-contain">
+          {printed?.length > 0 && (
+            <p className="pt-2 text-sm text-[var(--paper-dim)]">
+              Furigana <span lang="ja" className="text-[var(--paper)]">
+                {printed.map(r => `${r.base}（${r.text}）`).join('、')}
+              </span>
+            </p>
+          )}
+          {ready && tokenizerFailed && (
+            <p className="mt-2 text-xs text-[var(--paper-dim)]">
+              Basic lookup only. <button className="underline" onClick={retryTokenizer}>Retry Japanese analysis</button>
+            </p>
+          )}
           {error ? (
             <p className="mt-3 text-sm">{error} <button className="underline" onClick={retry}>Retry</button></p>
           ) : !ready ? (

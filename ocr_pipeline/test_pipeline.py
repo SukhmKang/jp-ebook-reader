@@ -119,6 +119,14 @@ class PipelineTests(unittest.TestCase):
         self.vision.assert_not_called()
         self.r2.assert_not_called()
 
+    def test_jev_requires_a_budget_and_is_excluded_from_offline_review(self):
+        with self.assertRaisesRegex(ValueError, "Jev budget"):
+            self.scan(rerank_senses=True)
+        with self.assertRaisesRegex(ValueError, "Offline review"):
+            self.scan(review_json=self.local, rerank_senses=True, jev_budget=object())
+        self.r2.assert_not_called()
+        self.vision.assert_not_called()
+
     def test_force_cannot_silently_drop_existing_predictions(self):
         self.store.objects[KEY] = b'{"sense_reranker":{"lookupVersion":2}}'
         with self.assertRaisesRegex(ValueError, "predictions"):

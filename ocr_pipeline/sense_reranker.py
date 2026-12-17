@@ -1,314 +1,276 @@
-"""Precompute contextual JMdict sense rankings for reader OCR data.
+"""Prepare Jev decisions with the same dictionary, tokenizer and lookup as the offline reader."""
 
-The heavy ML dependencies are imported lazily, so ordinary OCR continues to
-work without PyTorch installed. Rankings are attached to their OCR word and
-therefore remain available to the reader offline.
-"""
-
-from __future__ import annotations
-
+import asyncio
+import hashlib
 import json
 import math
 import os
+import sqlite3
 import subprocess
 import tempfile
-import time
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
-# The Xet transfer path has proven unreliable for this private 1.1 GB file on
-# macOS. Plain Hub HTTP is resumable and is only used for the first download.
-os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+import httpx
 
-MODEL_ID = "sukhmkang/japanese-sense-reranker-xlmr-large"
-MODEL_REVISION = "16a08022e8f0051c0cee54a03da92000dbbaa8fd"
-FORMATTER_VERSION = 1
-MAX_LENGTH = 256
-CANDIDATE_MAX_LENGTH = 72
-_MODEL_CACHE = None
+import jev
+from book_store import validate_book
+from ocr_pipeline import DEFAULT_CACHE, atomic_write, encode
+
+LOOKUP_VERSION = 3
+APP = Path(__file__).resolve().parents[1] / "app"
 
 
-def _crop_context(tokenizer, occurrence: dict, candidate_ids: list[int]) -> list[int]:
-    """Create segment A while guaranteeing that the marked target survives."""
-    text = occurrence["context"]
-    start = occurrence["charOffset"]
-    target = occurrence["target"]
-    left = text[:start]
-    right = text[start + len(target):]
-    reading = occurrence.get("reading") or target
-    header = f"{target}【{reading}】 ⟂ "
-
-    header_ids = tokenizer.encode(header, add_special_tokens=False)
-    left_ids = tokenizer.encode(left, add_special_tokens=False)
-    target_ids = tokenizer.encode(f"<t>{target}</t>", add_special_tokens=False)
-    right_ids = tokenizer.encode(right, add_special_tokens=False)
-    special = tokenizer.num_special_tokens_to_add(pair=True)
-    available = max(0, MAX_LENGTH - len(candidate_ids) - special - len(header_ids) - len(target_ids))
-
-    # Share the context budget, then give unused space from either side to the
-    # other. Keep the context closest to the target.
-    left_take = min(len(left_ids), available // 2)
-    right_take = min(len(right_ids), available - left_take)
-    left_take = min(len(left_ids), available - right_take)
-    return header_ids + left_ids[-left_take:] + target_ids + right_ids[:right_take]
+def rate():
+    if datetime.now(timezone.utc) < datetime(2027, 1, 1, tzinfo=timezone.utc):
+        return 0.021
+    return jev.USD_PER_MILLION
 
 
-def _encode_pair(tokenizer, occurrence: dict, candidate: dict) -> dict:
-    candidate_ids = tokenizer.encode(candidate["text"], add_special_tokens=False)[:CANDIDATE_MAX_LENGTH]
-    context_ids = _crop_context(tokenizer, occurrence, candidate_ids)
-    # XLM-R sentence pairs use: <s> A </s></s> B </s>. Construct this
-    # directly because Transformers 5 removed prepare_for_model from the slow
-    # tokenizer class shipped with this repository.
-    input_ids = [tokenizer.bos_token_id, *context_ids, tokenizer.eos_token_id,
-                 tokenizer.eos_token_id, *candidate_ids, tokenizer.eos_token_id]
-    return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids)}
+@dataclass
+class Budget:
+    """One shared ceiling for all books, parallel workers and retry attempts in a run."""
+    limit: float
+    cost: float = 0
+    reserved: float = 0
+    tokens: int = 0
+    active: int = 0
+
+    # Reserve an entire standard context at the undiscounted price. Never
+    # assume that a timeout or an invalid response was free.
+    reservation = 65536 * jev.USD_PER_MILLION / 1e6
+
+    def __post_init__(self):
+        if not math.isfinite(self.limit) or self.limit <= 0:
+            raise ValueError("Provide a positive Jev budget in USD")
+
+    def reserve(self):
+        if self.cost + self.reserved + self.reservation > self.limit:
+            raise RuntimeError("Jev budget reached. Completed decisions are saved for the next run.")
+        self.reserved += self.reservation
+
+    def settle(self, tokens, cost):
+        self.tokens += tokens
+        self.cost += cost
+        self.reserved -= self.reservation
+        if cost > self.reservation or self.cost > self.limit:
+            raise RuntimeError("Unexpected Jev charge. Stopping before another request.")
 
 
-def _softmax(values: list[float]) -> list[float]:
-    peak = max(values)
-    exps = [math.exp(value - peak) for value in values]
-    total = sum(exps)
-    return [value / total for value in exps]
+def _metadata(stream):
+    header = next(stream, None)
+    if not header:
+        raise ValueError("Missing Jev request header")
+    meta = json.loads(header)
+    if (meta.get("lookupVersion") != LOOKUP_VERSION or meta.get("model") != jev.MODEL
+            or not meta.get("dictionarySha256")):
+        raise ValueError("Reader, dictionary and Jev configuration must match")
+    return meta
 
 
-def _load_model():
-    global _MODEL_CACHE
-    if _MODEL_CACHE is not None:
-        return _MODEL_CACHE
-    try:
-        import torch
-        from transformers import AutoModelForSequenceClassification, AutoTokenizer
-    except ImportError as error:
-        raise RuntimeError(
-            "Sense reranking requires the optional dependencies in "
-            "ocr_pipeline/requirements-reranker.txt"
-        ) from error
-
-    token = os.environ.get("HF_API_KEY") or os.environ.get("HF_TOKEN")
-    device = "mps" if torch.backends.mps.is_available() else "cpu"
-    dtype = torch.float16 if device == "mps" else torch.float32
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=MODEL_REVISION, token=token)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        MODEL_ID,
-        revision=MODEL_REVISION,
-        token=token,
-        dtype=dtype,
-    ).to(device).eval()
-    _MODEL_CACHE = torch, tokenizer, model, device
-    return _MODEL_CACHE
+def batches(stream, batch_size):
+    """Bound both question count and size, sharing one passage per HTTP request."""
+    if not 1 <= batch_size <= 64:
+        raise ValueError("Jev batch size must be between 1 and 64")
+    batch, size = [], 0
+    for line in stream:
+        row = json.loads(line)
+        # Bound each question and the passage together. Summing the full
+        # one-question size overcounts the shared passage conservatively.
+        n = len(encode(jev.build_payload([row])))
+        if n > 30000:
+            raise ValueError("Jev question too large. Review the dictionary entry before processing.")
+        if batch and (row["context"] != batch[0]["context"] or len(batch) >= batch_size or size + n > 55000):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += n
+    if batch:
+        yield batch
 
 
-def score_occurrences(requests: dict, batch_size: int = 24) -> list[list[dict]]:
-    torch, tokenizer, model, device = _load_model()
-    from tqdm import tqdm
-
-    occurrences = requests["occurrences"]
-    grouped = [[] for _ in occurrences]
-    pending = []
-    owners = []
-    progress = tqdm(
-        total=sum(len(occurrence["candidates"]) for occurrence in occurrences),
-        desc="Ranking senses",
-        unit="pair",
-    )
-
-    def flush() -> None:
-        if not pending:
-            return
-        batch = tokenizer.pad(pending, padding=True, return_tensors="pt")
-        batch = {key: value.to(device) for key, value in batch.items()}
-        with torch.inference_mode():
-            values = model(**batch).logits[:, 0].float().cpu().tolist()
-        for logit, (occurrence_index, candidate_index) in zip(values, owners):
-            grouped[occurrence_index].append((candidate_index, logit))
-        progress.update(len(values))
-        pending.clear()
-        owners.clear()
-
-    for occurrence_index, occurrence in enumerate(occurrences):
-        for candidate_index, candidate in enumerate(occurrence["candidates"]):
-            pending.append(_encode_pair(tokenizer, occurrence, candidate))
-            owners.append((occurrence_index, candidate_index))
-            if len(pending) >= batch_size:
-                flush()
-    flush()
-    progress.close()
-
-    rankings = []
-    for occurrence, scores in zip(occurrences, grouped):
-        probabilities = _softmax([score for _, score in scores])
-        ranked = [
-            {"id": occurrence["candidates"][candidate_index]["id"], "score": round(probability, 6)}
-            for (candidate_index, _), probability in zip(scores, probabilities)
-        ]
-        ranked.sort(key=lambda item: item["score"], reverse=True)
-        rankings.append(ranked)
-    return rankings
+def estimate(request_path, batch_size=24):
+    with request_path.open(encoding="utf-8") as f:
+        _metadata(f)
+        count = calls = tokens = 0
+        for batch in batches(f, batch_size):
+            count += len(batch)
+            calls += 1
+            tokens += jev.estimate_tokens(jev.build_payload(batch))
+        return {"decisions": count, "calls": calls, "tokens": tokens}
 
 
-def score_occurrences_remote(
-    requests: dict,
-    endpoint_url: str,
-    batch_size: int = 64,
-    pairs_per_request: int = 768,
-) -> list[list[dict]]:
-    """Score occurrences on a private HF endpoint without sending one huge request."""
-    try:
-        import httpx
-        from tqdm import tqdm
-    except ImportError as error:
-        raise RuntimeError("Remote sense reranking requires httpx and tqdm") from error
-
-    token = os.environ.get("HF_API_KEY") or os.environ.get("HF_TOKEN")
-    if not token:
-        raise RuntimeError("HF_API_KEY or HF_TOKEN is required for the private endpoint")
-
-    occurrences = requests["occurrences"]
-    chunks = []
-    current = []
-    current_pairs = 0
-    for occurrence in occurrences:
-        pair_count = len(occurrence["candidates"])
-        if current and current_pairs + pair_count > pairs_per_request:
-            chunks.append(current)
-            current = []
-            current_pairs = 0
-        current.append(occurrence)
-        current_pairs += pair_count
-    if current:
-        chunks.append(current)
-
-    rankings = []
-    progress = tqdm(total=sum(len(item["candidates"]) for item in occurrences), desc="Ranking senses", unit="pair")
-    headers = {"Authorization": f"Bearer {token}"}
-    with httpx.Client(timeout=httpx.Timeout(600.0, connect=30.0), headers=headers) as client:
-        for chunk_index, chunk in enumerate(chunks, 1):
-            for attempt in range(6):
-                try:
-                    response = client.post(endpoint_url, json={"inputs": chunk, "batch_size": batch_size})
-                except httpx.RequestError:
-                    if attempt == 5:
-                        raise
-                    time.sleep(min(30, 2 ** attempt))
-                    continue
-                if response.status_code not in {429, 500, 502, 503, 504}:
-                    response.raise_for_status()
-                    break
-                if attempt == 5:
-                    response.raise_for_status()
-                time.sleep(min(30, 2 ** attempt))
-            payload = response.json()
-            chunk_rankings = payload.get("rankings") if isinstance(payload, dict) else None
-            if chunk_rankings is None or len(chunk_rankings) != len(chunk):
-                raise RuntimeError(f"Unexpected endpoint response for chunk {chunk_index}: {payload!r}")
-            rankings.extend(chunk_rankings)
-            progress.update(sum(len(item["candidates"]) for item in chunk))
-    progress.close()
-    return rankings
+def _fingerprint(meta, row):
+    # The user-visible text, hints, choices, prompt, dictionary, model and
+    # offsets must all agree. Never reuse by dictionary IDs alone.
+    identity = [meta, jev.MODEL_REVISION, row["key"], jev.build_payload([row]),
+                [candidate["id"] for candidate in row["candidates"]]]
+    return hashlib.sha256(encode(identity)).hexdigest()
 
 
-def enrich_ocr_json(
-    ocr_path: Path,
-    app_dir: Path,
-    dictionary_path: Path,
-    batch_size: int = 24,
-    endpoint_url: str | None = None,
-    reuse_compatible_rankings: bool = False,
-) -> int:
-    ocr_path = ocr_path.resolve()
-    app_dir = app_dir.resolve()
-    dictionary_path = dictionary_path.resolve()
-    if not dictionary_path.exists():
-        raise FileNotFoundError(
-            f"Sense-aware dictionary not found: {dictionary_path}. Rebuild it with app/scripts/build_dict.js."
-        )
+def _validate_answer(row, answer):
+    if not isinstance(answer, dict) or set(answer) != {"id", "score", "second"}:
+        raise ValueError("Incomplete Jev decision")
+    score, second = answer["score"], answer["second"]
+    if (any(type(x) not in (float, int) for x in (score, second))
+            or not 0 <= second <= score <= 1 or score + second > 1.00001
+            or (answer["id"] is not None and answer["id"] not in {c["id"] for c in row["candidates"]})):
+        raise ValueError("Invalid Jev decision")
 
-    with tempfile.TemporaryDirectory(prefix="sense-reranker-") as temp_dir:
-        request_path = Path(temp_dir) / "requests.json"
-        subprocess.run(
-            [
-                "node",
-                str(app_dir / "scripts" / "build_rerank_requests.js"),
-                str(ocr_path),
-                str(dictionary_path),
-                str(request_path),
-            ],
-            cwd=app_dir,
-            check=True,
-        )
-        requests = json.loads(request_path.read_text())
 
-    if not requests["occurrences"]:
-        return 0
-    if not requests.get("dictionarySha256"):
-        raise RuntimeError("Dictionary is missing __meta__.sourceSha256; rebuild dictionary version 4.")
-
-    ocr = json.loads(ocr_path.read_text())
-    old_rankings = {}
-    changed = []
-    for index, occurrence in enumerate(requests["occurrences"]):
-        word = ocr["pages"][occurrence["pageIndex"]]["blocks"][occurrence["blockIndex"]]["paragraphs"][occurrence["paragraphIndex"]]["words"][occurrence["wordIndex"]]
-        previous = word.get("sense_ranking") or {}
-        old_ids = sorted(item["id"] for item in previous.get("senses", []))
-        new_ids = sorted(item["id"] for item in occurrence["candidates"])
-        # This migration only changes the early particle shortcut. Identical
-        # sense IDs imply the same matched target and the same model input.
-        if (reuse_compatible_rankings and old_ids == new_ids and
-                previous.get("dictionarySha256") == requests["dictionarySha256"] and
-                previous.get("model") == MODEL_ID and
-                previous.get("modelRevision") == MODEL_REVISION and
-                previous.get("formatterVersion") == FORMATTER_VERSION):
-            old_rankings[index] = previous["senses"]
+async def _request(client, rows, budget):
+    key = os.getenv("OPENROUTER_API_KEY")
+    if not key:
+        raise RuntimeError("Set OPENROUTER_API_KEY for Jev scoring")
+    for attempt in range(4):
+        # A narrow budget should slow the batch, never cancel already
+        # billed calls just because another worker claimed a reservation.
+        while budget.active and budget.cost + budget.reserved + budget.reservation > budget.limit:
+            await asyncio.sleep(.05)
+        budget.reserve()
+        budget.active += 1
+        delay = 2 ** attempt
+        try:
+            results, tokens, cost = await jev.send(client, key, rows)
+        except httpx.HTTPStatusError as e:
+            status = e.response.status_code
+            if status not in {408, 429, 500, 502, 503, 504} or attempt == 3:
+                raise RuntimeError(f"Jev returned HTTP {status}. No book was replaced.") from None
+            retry = e.response.headers.get("retry-after", "")
+            if retry.isdecimal():
+                delay = max(delay, min(120, int(retry)))
+        except httpx.RequestError:
+            if attempt == 3:
+                raise RuntimeError("Jev unavailable. Rerun to resume from checkpoints.") from None
         else:
-            changed.append((index, occurrence))
+            budget.settle(tokens, cost)
+            if len(results) != len(rows):
+                raise ValueError("Missing Jev decisions")
+            for row, answer in zip(rows, results):
+                _validate_answer(row, answer)
+            return results
+        finally:
+            budget.active -= 1
+        await asyncio.sleep(delay)
 
-    if changed:
-        score_requests = {**requests, "occurrences": [occurrence for _, occurrence in changed]}
-        new_rankings = (
-            score_occurrences_remote(score_requests, endpoint_url, batch_size=batch_size)
-            if endpoint_url
-            else score_occurrences(score_requests, batch_size=batch_size)
-        )
+
+def _attach(book, row, answer):
+    for field in ("pageIndex", "blockIndex", "paragraphIndex", "wordIndex"):
+        if type(row[field]) is not int or row[field] < 0:
+            raise ValueError("Invalid word address")
+    para = book["pages"][row["pageIndex"]]["blocks"][row["blockIndex"]]["paragraphs"][row["paragraphIndex"]]
+    word = para["words"][row["wordIndex"]]
+    offset = row["wordOffset"]
+    if type(offset) is not int or offset < 0 or offset * 2 >= len(word["text"].encode("utf-16-le")):
+        raise ValueError("Invalid Jev word offset")
+    word["text"].encode("utf-16-le")[:offset * 2].decode("utf-16-le")
+    rank = dict(answer, lookupVersion=LOOKUP_VERSION, target=row["target"], key=row["key"])
+    if offset == 0:
+        word["sense_ranking"] = rank
     else:
-        new_rankings = []
-    if len(new_rankings) != len(changed):
-        raise RuntimeError("Reranker returned an incomplete set of rankings; OCR was not changed.")
-    rankings = [None] * len(requests["occurrences"])
-    for index, ranking in old_rankings.items():
-        rankings[index] = ranking
-    for (index, _), ranking in zip(changed, new_rankings):
-        rankings[index] = ranking
-    print(f"[sense] Reused {len(old_rankings)} compatible rankings; scored {len(changed)} changed occurrences.")
-    # A changed lookup can turn a formerly ambiguous word into an unambiguous
-    # one. Drop every old ranking before attaching the new candidate set.
-    for page in ocr.get("pages", []):
-        if not page:
-            continue
-        for block in page.get("blocks", []):
-            for paragraph in block.get("paragraphs", []):
-                for word in paragraph.get("words", []):
+        word.setdefault("sense_rankings", {})[str(offset)] = rank
+
+
+async def score(book, request_path, cache_path, budget, batch_size=24, workers=4):
+    """Only modify the in-memory copy. The caller commits after every batch succeeds."""
+    if not 1 <= workers <= 16:
+        raise ValueError("Choose between 1 and 16 Jev workers")
+    previous = book.get("sense_reranker") or {}
+    if previous.get("lookupVersion", 0) > LOOKUP_VERSION:
+        raise ValueError("Refusing to downgrade newer sense data")
+    for page in book["pages"]:
+        for block in page["blocks"]:
+            for para in block["paragraphs"]:
+                for word in para["words"]:
                     word.pop("sense_ranking", None)
-    for occurrence, ranking in zip(requests["occurrences"], rankings):
-        word = ocr["pages"][occurrence["pageIndex"]]["blocks"][occurrence["blockIndex"]]["paragraphs"][occurrence["paragraphIndex"]]["words"][occurrence["wordIndex"]]
-        word["sense_ranking"] = {
-            "dictionarySha256": requests["dictionarySha256"],
-            "model": MODEL_ID,
-            "modelRevision": MODEL_REVISION,
-            "formatterVersion": FORMATTER_VERSION,
-            "lookupVersion": requests["lookupVersion"],
-            "target": occurrence["target"],
-            "senses": ranking,
-        }
+                    word.pop("sense_rankings", None)
 
-    ocr["sense_reranker"] = {
-        "dictionarySha256": requests["dictionarySha256"],
-        "model": MODEL_ID,
-        "modelRevision": MODEL_REVISION,
-        "formatterVersion": FORMATTER_VERSION,
-        "lookupVersion": requests["lookupVersion"],
-        "occurrenceCount": len(rankings),
-        "reusedCount": len(old_rankings),
-        "scoredCount": len(changed),
-    }
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    count = reused = 0
+    with closing(sqlite3.connect(cache_path)) as db, request_path.open(encoding="utf-8") as stream:
+        db.execute("CREATE TABLE IF NOT EXISTS decisions (digest TEXT PRIMARY KEY, answer TEXT NOT NULL)")
+        meta = _metadata(stream)
+        iterator = batches(stream, batch_size)
+        async with httpx.AsyncClient(timeout=45) as client:
+            inflight = {}
+            stopped = False
 
-    ocr_path.write_text(json.dumps(ocr, ensure_ascii=False, separators=(",", ":")))
-    return len(rankings)
+            async def worker():
+                nonlocal count, reused
+                while not stopped:
+                    batch = next(iterator, None)
+                    if batch is None:
+                        return
+                    pending = {}
+                    for row in batch:
+                        digest = _fingerprint(meta, row)
+                        if digest in inflight:
+                            inflight[digest].append(row)
+                            reused += 1
+                            continue
+                        hit = db.execute("SELECT answer FROM decisions WHERE digest=?", (digest,)).fetchone()
+                        if hit:
+                            answer = json.loads(hit[0])
+                            _validate_answer(row, answer)
+                            _attach(book, row, answer)
+                            reused += 1
+                        else:
+                            pending[digest] = inflight[digest] = [row]
+                    if pending:
+                        rows = [items[0] for items in pending.values()]
+                        answers = await _request(client, rows, budget)
+                        with db:
+                            for (digest, items), answer in zip(pending.items(), answers):
+                                db.execute("INSERT OR REPLACE INTO decisions VALUES (?,?)",
+                                           (digest, json.dumps(answer, allow_nan=False)))
+                                del inflight[digest]
+                                for row in items:
+                                    _attach(book, row, answer)
+                    count += len(batch)
+                    if count // 5000 != (count - len(batch)) // 5000:
+                        print(f"[Jev] {count:,} processed, {reused:,} cached, run cost ${budget.cost:.5f}",
+                              flush=True)
+
+            jobs = [asyncio.create_task(worker()) for _ in range(workers)]
+            try:
+                await asyncio.gather(*jobs)
+            finally:
+                stopped = True
+                await asyncio.gather(*jobs, return_exceptions=True)
+
+    if not count and previous.get("occurrenceCount", 0):
+        raise ValueError("Unexpected empty request set for a previously scored book")
+    book["sense_reranker"] = {**meta, "modelRevision": jev.MODEL_REVISION, "occurrenceCount": count,
+                              "revision": previous.get("revision", 0) + 1}
+    print(f"[Jev] {count:,} decisions, {reused:,} reused. Run cost ${budget.cost:.6f}.")
+    return count
+
+
+def prepare(ocr_path, output, *, app_dir=APP, dictionary_path=None):
+    dictionary = dictionary_path or app_dir / "public" / "dict" / "jmdict.json"
+    subprocess.run(["node", str(app_dir / "scripts" / "build_rerank_requests.js"),
+                    str(ocr_path.resolve()), str(dictionary.resolve()), str(output.resolve())], check=True)
+
+
+def enrich_ocr_json(ocr_path, *, budget, batch_size=24, workers=4, cache_dir=DEFAULT_CACHE / "jev",
+                    destination=None, app_dir=APP, dictionary_path=None):
+    """With no budget, emit a local estimate and never send or modify anything."""
+    original = ocr_path.read_bytes()
+    book = json.loads(original)
+    validate_book(book, ocr_path.name)
+    with tempfile.TemporaryDirectory() as tmp:
+        request_path = Path(tmp) / "inputs.jsonl"
+        source = Path(tmp) / ocr_path.name
+        source.write_bytes(original)
+        prepare(source, request_path, app_dir=app_dir, dictionary_path=dictionary_path)
+        totals = estimate(request_path, batch_size)
+        if budget is None:
+            return totals
+        asyncio.run(score(book, request_path, cache_dir / "decisions.sqlite3", budget, batch_size, workers))
+        validate_book(book, ocr_path.name)
+        if ocr_path.read_bytes() != original:
+            raise RuntimeError("Input OCR changed during Jev processing. Rerun with the current version.")
+        atomic_write(destination or ocr_path, encode(book))
+        return totals

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent / "ocr_pipeline"))
-from ocr_pipeline import DEFAULT_CACHE, VisionConfigurationError, run_pipeline
+from ocr_pipeline import DEFAULT_CACHE, VisionConfigurationError, add_jev_options, jev_options, run_pipeline
 
 PDFS_DIR = Path("pdfs")
 
@@ -26,7 +26,9 @@ def main():
     mode.add_argument("--force", action="store_true", help="Re-process even if already in R2")
     mode.add_argument("--repair-existing", action="store_true", help="Repair the live R2 exports")
     parser.add_argument("--local-only", action="store_true", help="Save locally without uploading")
+    add_jev_options(parser)
     args = parser.parse_args()
+    jev_options(parser, args)
 
     pdfs = sorted(PDFS_DIR.glob("*.pdf"))
     if not pdfs:
@@ -45,6 +47,8 @@ def main():
             print("  [stop] Fix GOOGLE_VISION_API_KEY before retrying.")
             raise SystemExit(1)
         except (Exception, SystemExit) as error:
+            if args.rerank_senses and isinstance(error, RuntimeError):
+                parser.exit(1, f"[stop] {error}\n")
             failures.append(pdf.name)
             print(f"  [error] {pdf.name}: {error}", file=sys.stderr)
         print()

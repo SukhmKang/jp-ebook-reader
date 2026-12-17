@@ -1,6 +1,7 @@
-// Reader lookups can offer more than one span without changing the saved v2 selection logic.
+// Shared by the offline reader and the book preparation tool.
 import { deinflect, entryMatchesConditions, dictionaryTermsForCandidate } from './deinflect.js'
-import { applySenseRanking, rankingMatchesLookup } from './lookup.js'
+import { decisionAt, selectSense } from './senseSelection.js'
+import { printedReading } from './furigana.js'
 
 const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々]/u
 const kana = /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u
@@ -94,7 +95,11 @@ function matchSpan(dict, span, pos, lemma, tokenText) {
   const seen = new Set()
   function add(term, conditions, lemmaOnly = false) {
     for (const record of recordsForTerm(dict, term)) {
-      if (seen.has(record) || !entryMatchesConditions(record.pos, conditions)) continue
+      // Verb-negating ない is an auxiliary adjective in JMdict, but its
+      // inflections (e.g. なかった) use the adjective conjugation rules.
+      const negative = pos === '助動詞' && term === 'ない' && lemma === term &&
+        record.pos?.includes('aux-adj') && entryMatchesConditions(['adj-i'], conditions)
+      if (seen.has(record) || (!negative && !entryMatchesConditions(record.pos, conditions))) continue
       if (lemmaOnly && !posAffinity(pos, record.pos)) continue
       seen.add(record)
       if (!groups.has(term)) groups.set(term, [])
@@ -178,6 +183,17 @@ function preferToken(matches, token, tokens) {
   }
   if (at < 0) at = matches.findIndex(groups => groups[0].span === token.surface_form)
   if (at < 1 || first.some(g => g.term === token.basic_form)) return
+  // Avoid joining a verb to the following particle (完了する + と), a
+  // particle to a verb stem (ここに + いた), or a past ending to the
+  // beginning of a loanword (見た + レポート).
+  const verbTo = token.pos === '動詞' && token.surface_form === 'する' && span === 'すると'
+  const particleI = token.pos === '助詞' && token.surface_form === 'に' && span === 'にい' &&
+    tokens.some(t => t.start === token.end && t.pos === '動詞')
+  const pastKana = token.pos === '助動詞' && token.surface_form === 'た' && /^た[ァ-ヶ]/u.test(span)
+  if (verbTo || particleI || pastKana) {
+    matches.unshift(...matches.splice(at, 1))
+    return
+  }
   const splitsToken = !tokens.some(t => t.end === token.start + span.length)
   const natural = first.some(g => g.entries.some(entry =>
     entry.pos?.includes('exp') || entry.headword === span ||
@@ -197,9 +213,13 @@ function preferToken(matches, token, tokens) {
 // the popup opens on the first span and offers the others as alternatives.
 export function lookupSpans(dict, tokenizer, tap, tokens = analyzeParagraph(tokenizer, tap.paraText ?? tap.text)) {
   const text = tap.paraText ?? tap.text
-  const hit = tap.hitOffset ?? tap.charOffset ?? 0
+  const at = tap.hitOffset ?? tap.charOffset ?? 0
+  // A group reading aligns to the span as a whole, not one kana per kanji.
+  // An explicit move in the popup must still reach each character.
+  const base = !tap.exact && tap.ruby?.find(r => r.start <= at && at < r.end)
+  const hit = base?.start ?? at
   const token = tokens.find(t => t.start <= hit && t.end > hit)
-  const start = tap.exact ? hit : token?.start ?? tap.charOffset ?? 0
+  const start = tap.exact ? hit : token?.start ?? base?.start ?? tap.charOffset ?? 0
 
   function scan(offset) {
     const context = token?.start === offset ? token : null
@@ -224,24 +244,66 @@ export function lookupSpans(dict, tokenizer, tap, tokens = analyzeParagraph(toke
       offset = hit
     }
   }
+  if (at > hit && (!matches.length || offset + matches[0][0].span.length <= at)) {
+    // A group reading can cover an unknown name or an unindexed spelling.
+    // Do not trap every tap on its first, unrelated dictionary fragment.
+    return lookupSpans(dict, tokenizer, { ...tap, exact: true }, tokens)
+  }
 
   return { matches, offset, token }
 }
 
-export function lookupTap(dict, tokenizer, tap, tokens) {
+function directLookup(dict, tokenizer, tap, tokens) {
   const { matches, offset, token } = lookupSpans(dict, tokenizer, tap, tokens)
-  // Keep the existing saved v2 order only for the exact target and
-  // candidate set it scored. Manual edits have no saved prediction.
-  const origin = tap.words?.find(item => item.charOffset === offset)
-  const saved = origin?.word.sense_ranking ?? (offset === tap.charOffset ? tap.senseRanking : null)
+  const saved = decisionAt(tap, offset)
+  const context = token?.start === offset ? token : null
   return matches.map(groups => {
     const span = groups[0].span
-    const ranking = saved && rankingMatchesLookup(groups, saved, dict.__meta__?.sourceSha256)
-      ? saved : null
-    const ordered = applySenseRanking(groups, ranking)
+    const selection = selectSense(groups, context, saved, dict.__meta__?.sourceSha256,
+      tap.paraText ?? tap.text, offset, tap.words, tap.ruby)
     const name = token?.pos_detail_1 === '固有名詞' && token.pos_detail_2 === '人名' &&
       token.reading && span.length <= token.surface_form.length
-      ? { text: token.surface_form, reading: token.reading } : null
-    return { span, offset, groups: ordered, ranking, name }
+      ? { text: token.surface_form, reading: printedReading(tap.ruby, token.start, token.surface_form) ?? token.reading } : null
+    return { span, offset, ...selection, name }
   })
+}
+
+// When a tap is inside a compound, offer the enclosing dictionary entry
+// first. Require a matching grammatical construction and an intact token
+// boundary. A longer title or a stray kana match is insufficient.
+function enclosingExpression(dict, tokenizer, tap, tokens, start) {
+  const index = tokens.findIndex(t => t.start === start)
+  if (index <= 0) return null
+  const token = tokens[index]
+  const prior = tokens[index - 1]
+  const verb = token.pos === '動詞' && token.pos_detail_1 === '自立'
+  const compound = verb && prior.pos === '動詞' && prior.pos_detail_1 === '自立' &&
+    prior.conjugated_form?.startsWith('連用')
+  const expression = verb && prior.pos === '助詞' && prior.pos_detail_1 === '格助詞' &&
+    tokens[index - 2]?.pos === '名詞'
+  const negative = token.surface_form === 'は' && prior.surface_form === 'に' &&
+    ['事', 'こと'].includes(tokens[index - 2]?.surface_form) && tokens[index - 3]?.basic_form === 'ない'
+  if (!compound && !expression && !negative) return null
+
+  const earlier = tokens[index - (compound ? 1 : expression ? 2 : 3)]
+  const [parent] = directLookup(dict, tokenizer, { ...tap, exact: true, hitOffset: earlier.start }, tokens)
+  if (!parent) return null
+  const end = parent.offset + parent.span.length
+  if (end < token.end || !tokens.some(t => t.end === end)) return null
+  const valid = parent.groups.some(group => {
+    if (!compound) return group.entries.some(e => e.pos?.includes('exp'))
+    return group.term.startsWith(prior.surface_form) && group.term !== prior.basic_form &&
+      /\p{Script=Han}/u.test(group.term) && group.entries.some(e => e.pos?.some(pos => pos.startsWith('v')))
+  })
+  return valid ? parent : null
+}
+
+export function lookupTap(dict, tokenizer, tap, tokens = analyzeParagraph(tokenizer, tap.paraText ?? tap.text)) {
+  const matches = directLookup(dict, tokenizer, tap, tokens)
+  if (!matches.length || tap.manual || tap.exact) return matches
+  const parent = enclosingExpression(dict, tokenizer, tap, tokens, matches[0].offset)
+  if (!parent || matches.some(m => m.span === parent.span)) return matches
+  // A constituent can have a high score for an irrelevant standalone
+  // meaning. Keep its definitions selectable without endorsing that guess.
+  return [parent, ...directLookup(dict, tokenizer, { ...tap, manual: true }, tokens)]
 }

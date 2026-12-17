@@ -71,7 +71,8 @@ test('storage errors still allow live lookup without claiming offline readiness'
 test('skip repeated large OCR downloads, refresh missing and incompatible copies', () => {
   const pages = new Array(528)
   const day = 24 * 60 * 60 * 1000
-  const checked = { ocrCheckedAt: day }
+  const checked = { ocrCheckedAt: day, ocrCheckedLookupVersion: 3 }
+  assert.equal(shouldRefreshOcr({ ocrCheckedAt: day }, pages, 528, day + 1), true)
   assert.equal(shouldRefreshOcr(checked, pages, 528, day + 1), false)
   assert.equal(shouldRefreshOcr(checked, pages, 528, 2 * day), true)
   assert.equal(shouldRefreshOcr(checked, null, 528, day + 1), true)
@@ -160,4 +161,19 @@ test('a quota failure does not copy the entire PDF into memory to retry', async 
   const quota = new DOMException('Full', 'QuotaExceededError')
   const file = { arrayBuffer: () => assert.fail('unexpected PDF copy') }
   await assert.rejects(writePdf(file, async () => { throw quota }), quota)
+})
+
+test('Jev updates follow OCR and decision revisions and recover legacy imports once', () => {
+  const pages = [{}, {}]
+  const metadata = { model: 'typesafe/jev-1.16', dictionarySha256: 'sha', revision: 2, lookupVersion: 3 }
+  const update = { pages, senseReranker: metadata, ocrRevision: 1 }
+  assert.equal(canReplaceOcr(update, pages, 2, 2, 1), true)
+  assert.equal(canReplaceOcr(update, pages, 2, 3, 1, 1), true)
+  assert.equal(canReplaceOcr(update, pages, 2, 3, 1, 2), false)
+  assert.equal(canReplaceOcr(update, pages, 2, 3, 1, 2, true), true)
+  assert.equal(canReplaceOcr(update, pages, 2, 3, 1, 3), false)
+  assert.equal(canReplaceOcr(update, pages, 2, 3, 2, 1), false)
+  for (const change of [{ revision: 0 }, { model: 'old' }, { lookupVersion: 4 }]) {
+    assert.equal(canReplaceOcr({ ...update, senseReranker: { ...metadata, ...change } }, pages, 2, 2), false)
+  }
 })

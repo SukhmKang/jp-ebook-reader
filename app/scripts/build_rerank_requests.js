@@ -1,117 +1,111 @@
 #!/usr/bin/env node
-
-/**
- * Build contextual dictionary-sense candidate lists from an OCR JSON file.
- *
- * This intentionally imports the reader's lookup implementation so upload-time
- * precomputation and tap-time lookup cannot drift apart.
- */
-
-import fs from 'fs'
-import path from 'path'
+// Emit one JSON record per ambiguous tap, in reading order. Stream to a
+// private temporary file so long books don't require a single huge string.
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { once } from 'node:events'
+import path from 'node:path'
 import kuromoji from 'kuromoji'
-import { buildLookupResults, LOOKUP_VERSION } from '../src/utils/lookup.js'
-
-const [ocrPath, dictPath, outputPath] = process.argv.slice(2)
-if (!ocrPath || !dictPath || !outputPath) {
-  console.error('Usage: node build_rerank_requests.js OCR_JSON DICT_JSON OUTPUT_JSON')
-  process.exit(1)
-}
-
-function buildTokenizer() {
-  const dictDir = path.resolve('node_modules/kuromoji/dict')
-  return new Promise((resolve, reject) => {
-    kuromoji.builder({ dicPath: dictDir }).build((error, tokenizer) => {
-      if (error) reject(error)
-      else resolve(tokenizer)
-    })
-  })
-}
-
-function wordOffset(paragraph, word, cursor) {
-  const found = paragraph.indexOf(word, cursor)
-  return found >= 0 ? found : cursor
-}
-
-function readingForSpan(tokenizer, span) {
-  return tokenizer.tokenize(span)
-    .map((token) => token.reading && token.reading !== '*' ? token.reading : token.surface_form)
-    .join('')
-}
+import { analyzeParagraph, lookupSpans } from '../src/utils/readerLookup.js'
+import { eligibleSenseIds, rubyEvidence } from '../src/utils/senseGrammar.js'
+import { LOOKUP_VERSION, SENSE_MODEL, passageAt, senseKey } from '../src/utils/senseSelection.js'
+import { readingParagraphs } from '../src/utils/ocrTap.js'
+import { applyOcrCorrections } from '../src/utils/ocrCorrections.js'
 
 function candidateText(entry, sense) {
-  const reading = entry.readings?.[0] ?? entry.reading ?? ''
-  const head = reading ? `${entry.headword}【${reading}】` : entry.headword
-  const tags = [...new Set([
-    ...(sense.pos ?? []),
-    ...(sense.misc ?? []),
-    ...(sense.field ?? []),
-    ...(sense.dialect ?? []),
-  ])]
-  const tagText = tags.length ? ` (${tags.join(', ')})` : ''
-  const notes = sense.info?.length ? ` — ${sense.info.join('; ')}` : ''
-  return `${head}${tagText} ${sense.glosses.join('; ')}${notes}`
+  const readings = entry.readings?.join('、') ?? entry.reading
+  const head = readings ? `${entry.headword}【${readings}】` : entry.headword
+  const tags = [...new Set([...(sense.pos ?? entry.pos ?? []), ...(sense.misc ?? []),
+    ...(sense.field ?? []), ...(sense.dialect ?? [])])]
+  return [head, tags.length && '(' + tags.join(', ') + ')', sense.glosses.join('; '),
+    sense.info?.join('; ')].filter(Boolean).join(' ')
 }
 
-const ocr = JSON.parse(fs.readFileSync(ocrPath, 'utf8'))
-const dict = JSON.parse(fs.readFileSync(dictPath, 'utf8'))
-const tokenizer = await buildTokenizer()
-const occurrences = []
+function hints(tokens, offset, span, alternatives) {
+  const parts = tokens.filter(t => t.start >= offset && t.end <= offset + span.length)
+  if (!parts.length || parts.map(t => t.surface_form).join('') !== span) return {}
+  return {
+    reading: alternatives ? undefined : parts.map(t => t.reading && t.reading !== '*' ? t.reading : t.surface_form).join(''),
+    pos: parts.map(t => [t.pos, t.pos_detail_1].filter(x => x && x !== '*').join(' ')).join(' + '),
+  }
+}
 
-for (let pageIndex = 0; pageIndex < (ocr.pages ?? []).length; pageIndex++) {
-  const page = ocr.pages[pageIndex]
-  if (!page) continue
-  for (let blockIndex = 0; blockIndex < (page.blocks ?? []).length; blockIndex++) {
-    const block = page.blocks[blockIndex]
-    for (let paragraphIndex = 0; paragraphIndex < (block.paragraphs ?? []).length; paragraphIndex++) {
-      const paragraph = block.paragraphs[paragraphIndex]
-      let cursor = 0
-      for (let wordIndex = 0; wordIndex < (paragraph.words ?? []).length; wordIndex++) {
-        const word = paragraph.words[wordIndex]
-        const charOffset = wordOffset(paragraph.text, word.text, cursor)
-        cursor = charOffset + word.text.length
-        const token = tokenizer.tokenize(word.text)[0]
-        const results = buildLookupResults(
-          dict,
-          paragraph.text.slice(charOffset),
-          token?.pos && token.pos !== '*' ? token.pos : null,
-          token?.basic_form && token.basic_form !== '*' ? token.basic_form : null,
-          word.text,
-        )
-        if (!results.length) continue
-
-        const span = results[0].span
-        const candidates = []
-        const seen = new Set()
-        for (const group of results) {
-          for (const entry of group.entries) {
+export function* occurrences(ocr, dict, tokenizer) {
+  const dictionary = dict.__meta__?.sourceSha256
+  if (!dictionary) throw new Error('Use the versioned JMdict dictionary with a source SHA-256.')
+  const pages = applyOcrCorrections(ocr.filename, ocr.pages)
+  for (const [pageIndex, page] of pages.entries()) {
+    // Corrections can elide duplicate boxes. Match the original by position
+    // object (preserved by applyOcrCorrections), never by repeated text.
+    const indices = new Map()
+    if (page !== ocr.pages[pageIndex]) {
+      for (const block of ocr.pages[pageIndex].blocks) {
+        for (const para of block.paragraphs) {
+          para.words.forEach((w, i) => indices.set(w.bounding_box, i))
+        }
+      }
+    }
+    for (const { text, words, ruby } of readingParagraphs(page)) {
+      const tokens = analyzeParagraph(tokenizer, text)
+      const seen = new Set()
+      for (const { word, charOffset } of words) {
+        let hit = charOffset
+        for (const ch of word.text) {
+          const hitOffset = hit
+          hit += ch.length
+          const { matches, offset, token } = lookupSpans(dict, tokenizer,
+            { text: word.text, paraText: text, charOffset, hitOffset, ruby }, tokens)
+          if (!matches.length || seen.has(offset)) continue
+          seen.add(offset)
+          const groups = matches[0]
+          const target = groups[0].span
+          const printed = rubyEvidence(groups, ruby, offset)
+          const ids = eligibleSenseIds(groups, token?.start === offset ? token : null, printed)
+          if (ids.size < 2) continue
+          const origin = words.findLast(w => w.charOffset <= offset)
+          const candidates = new Map()
+          for (const { entries } of groups) for (const entry of entries) {
             for (const sense of entry.senses ?? []) {
-              if (seen.has(sense.id)) continue
-              seen.add(sense.id)
-              candidates.push({ id: sense.id, text: candidateText(entry, sense) })
+              if (ids.has(sense.id)) candidates.set(sense.id, candidateText(entry, sense))
             }
           }
+          const passage = passageAt(text, offset, words)
+          yield {
+            pageIndex, blockIndex: origin.blockIndex, paragraphIndex: origin.paragraphIndex,
+            wordIndex: indices.get(origin.word.bounding_box) ?? origin.wordIndex,
+            wordOffset: offset - origin.charOffset, ...passage,
+            target, ...hints(tokens, offset, target, groups.filter(g =>
+              g.entries.some(e => e.senses?.some(s => ids.has(s.id)))).length > 1),
+            ...(printed && { reading: printed.reading }),
+            key: senseKey(dictionary, passage.context, passage.charOffset, target, ids, printed?.reading),
+            candidates: [...candidates].map(([id, text]) => ({ id, text })),
+          }
         }
-        if (candidates.length < 2) continue
-        occurrences.push({
-          pageIndex,
-          blockIndex,
-          paragraphIndex,
-          wordIndex,
-          charOffset,
-          target: span,
-          reading: readingForSpan(tokenizer, span),
-          context: paragraph.text,
-          candidates,
-        })
       }
     }
   }
 }
 
-fs.writeFileSync(outputPath, JSON.stringify({
-  dictionarySha256: dict.__meta__?.sourceSha256 ?? null,
-  lookupVersion: LOOKUP_VERSION,
-  occurrences,
-}))
-console.log(`Prepared ${occurrences.length} ambiguous lookup occurrences.`)
+async function main() {
+  const [ocrPath, dictPath, outputPath] = process.argv.slice(2)
+  if (!outputPath) throw new Error('Expected OCR_JSON DICT_JSON OUTPUT_JSONL')
+  const ocr = JSON.parse(fs.readFileSync(ocrPath, 'utf8'))
+  const dict = JSON.parse(fs.readFileSync(dictPath, 'utf8'))
+  const dicPath = fileURLToPath(new URL('../public/kuromoji', import.meta.url))
+  const tokenizer = await new Promise((resolve, reject) => {
+    kuromoji.builder({ dicPath }).build((error, t) => error ? reject(error) : resolve(t))
+  })
+  const out = fs.createWriteStream(outputPath, { flags: 'wx', mode: 0o600 })
+  out.write(JSON.stringify({ lookupVersion: LOOKUP_VERSION, model: SENSE_MODEL,
+    dictionarySha256: dict.__meta__.sourceSha256 }) + '\n')
+  let count = 0
+  for (const item of occurrences(ocr, dict, tokenizer)) {
+    if (!out.write(JSON.stringify(item) + '\n')) await once(out, 'drain')
+    count++
+  }
+  out.end()
+  await once(out, 'finish')
+  console.log(`Prepared ${count} ambiguous locations for ${ocr.filename}.`)
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) await main()

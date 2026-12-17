@@ -20,6 +20,9 @@ export function linkColumns(page) {
   const samples = []
   const candidates = []
   for (const block of page?.blocks ?? []) {
+    // Manga bubbles have already been reconstructed in print order.
+    // Their sparse columns cannot establish (or follow) prose margins.
+    if (block.manga === true) continue
     let previous
     for (const para of block.paragraphs ?? []) {
       const words = para.words ?? []

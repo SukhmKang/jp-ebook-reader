@@ -1,4 +1,4 @@
-import { LOOKUP_VERSION } from './lookup.js'
+import { LOOKUP_VERSION, SENSE_MODEL } from './senseSelection.js'
 
 // Matches app/scripts/build_dict.js and the versioned object in upload_dict.py.
 // v1–3 were flat indexes. Version 4 indexes by entry ID and includes senses.
@@ -66,20 +66,31 @@ export async function writePdf(file, write) {
 // current or unranked book can get repairs, so check its headers once a day.
 const MIN_RANKING_VERSION = 2
 
+// Older readers could record a newer file timestamp before rejecting an
+// unsupported format, or import only the first word of a multi-word box.
+export function needsLookupMigration(book) {
+  return (book.ocrCheckedLookupVersion ?? 0) < LOOKUP_VERSION
+}
+
 export function shouldRefreshOcr(book, pages, pageCount, now = Date.now()) {
-  if (pages?.length !== pageCount) return true
+  if (pages?.length !== pageCount || needsLookupMigration(book)) return true
   return now - (book.ocrCheckedAt ?? 0) >= 24 * 60 * 60 * 1000
 }
 
-export function canReplaceOcr(fresh, pages, pageCount, currentVersion = 0, currentRevision = 0) {
+export function canReplaceOcr(fresh, pages, pageCount, currentVersion = 0, currentRevision = 0, currentSenseRevision = 0, migrating = false) {
   if (!pageCount || !Array.isArray(fresh?.pages) || fresh.pages.length !== pageCount) return false
   const incoming = fresh.senseReranker?.lookupVersion ?? 0
   const revision = fresh.ocrRevision ?? 0
   if (!Number.isSafeInteger(incoming) || incoming < 0 || incoming > LOOKUP_VERSION ||
       !Number.isSafeInteger(revision) || revision < 0) return false
+  const serial = fresh.senseReranker?.revision ?? 0
+  if (incoming === LOOKUP_VERSION && (fresh.senseReranker.model !== SENSE_MODEL ||
+      !Number.isSafeInteger(serial) || serial < 1 || !fresh.senseReranker.dictionarySha256)) return false
+  if (incoming === currentVersion && serial < currentSenseRevision) return false
   if (pages?.length !== pageCount) return true
   if (incoming < currentVersion || revision < currentRevision) return false
-  const newerRankings = incoming >= MIN_RANKING_VERSION && incoming > currentVersion
+  const newerRankings = incoming >= MIN_RANKING_VERSION &&
+    (incoming > currentVersion || (incoming === LOOKUP_VERSION && (serial > currentSenseRevision || migrating)))
   if (!newerRankings && revision === currentRevision) return false
 
   // Null pages become empty placeholders on import. Never lose a readable

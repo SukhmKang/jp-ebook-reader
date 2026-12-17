@@ -17,6 +17,12 @@ function getTokenizer() {
 }
 
 export function useKuromoji() {
+  const [failed, setFailed] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+  function retry() {
+    setFailed(false)
+    setAttempt(n => n + 1)
+  }
   const [tokenizer, setTokenizer] = useState(() => tokenizerSingleton)
 
   useEffect(() => {
@@ -25,10 +31,11 @@ export function useKuromoji() {
     getTokenizer().then((value) => {
       if (!cancelled) setTokenizer(value)
     }).catch((err) => {
+      if (!cancelled) setFailed(true)
       console.warn('[kuromoji] continuing without tokenizer:', err)
     })
     return () => { cancelled = true }
-  }, [tokenizer])
+  }, [tokenizer, attempt])
 
-  return { tokenizer, ready: !!tokenizer }
+  return { tokenizer, ready: !!tokenizer, failed, retry }
 }

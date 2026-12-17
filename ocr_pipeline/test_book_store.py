@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 from botocore.exceptions import ClientError
 
-from book_store import head_etag, is_book_key, publish_book, validate_book, validate_page
+import jev
+from book_store import count_decisions, head_etag, is_book_key, publish_book, validate_book, validate_page
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compress_r2_jsons
@@ -28,6 +29,21 @@ def book(text="靴", revision=1):
     page = {"width": 10, "height": 12, "page_index": 0, "full_text": text, "blocks": [block]}
     return {"filename": "book", "page_count": 1, "pages": [page], "ocr_revision": revision,
             "sense_reranker": {"lookupVersion": 2}, "dpi": 150}
+
+
+def jev_book():
+    data = book("𠮷目")
+    data["sense_reranker"] = {
+        "lookupVersion": 3, "model": jev.MODEL, "modelRevision": jev.MODEL_REVISION,
+        "dictionarySha256": "f" * 64, "revision": 2, "occurrenceCount": 2,
+    }
+    word = data["pages"][0]["blocks"][0]["paragraphs"][0]["words"][0]
+    word["sense_ranking"] = {
+        "lookupVersion": 3, "key": "a" * 16, "target": "𠮷",
+        "id": "1:2", "score": .94, "second": .04,
+    }
+    word["sense_rankings"] = {"2": dict(word["sense_ranking"], key="b" * 16, target="目", id=None)}
+    return data, word
 
 
 def encode(value):
@@ -97,6 +113,69 @@ class ValidationTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 publish_book(client, "bucket", KEY, encode(invalid), expected_etag=None)
             self.assertEqual(client.writes, [])
+
+
+class JevValidationTests(unittest.TestCase):
+    def test_count_includes_in_box_abstentions_and_allows_adjusted_ocr_repairs(self):
+        data, word = jev_book()
+        validate_book(data, KEY)
+        self.assertEqual(count_decisions(data), 2)
+        del word["sense_ranking"]
+        with self.assertRaisesRegex(ValueError, "count mismatch"):
+            validate_book(data, KEY)
+        data["sense_reranker"]["occurrenceCount"] = count_decisions(data)
+        self.assertEqual(count_decisions(data), 1)
+        validate_book(data, KEY)
+
+    def test_invalid_metadata_cannot_replace_an_existing_book(self):
+        client = Store(encode(jev_book()[0]))
+        etag = head_etag(client, "bucket", KEY)
+        for change in [
+            {"lookupVersion": 4}, {"lookupVersion": 2}, {"model": "different"},
+            {"modelRevision": "other"}, {"dictionarySha256": "z" * 64},
+            {"dictionarySha256": None}, {"revision": 0}, {"revision": 1}, {"revision": True},
+            {"occurrenceCount": 3}, {"occurrenceCount": 2.0}, {"occurrenceCount": None},
+        ]:
+            data, _ = jev_book()
+            data["sense_reranker"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                publish_book(client, "bucket", KEY, encode(data), expected_etag=etag,
+                             require_same_ocr=True)
+        self.assertEqual(client.writes, [])
+
+    def test_malformed_jev_decisions_never_publish(self):
+        client = Store()
+        for change in [
+            {"lookupVersion": 2}, {"key": "x" * 16}, {"key": None},
+            {"target": ""}, {"id": " "}, {"id": False}, {"score": True},
+            {"second": None}, {"second": -1}, {"second": .2}, {"score": .01},
+            {"score": .91, "second": 0},
+        ]:
+            data, word = jev_book()
+            word["sense_rankings"]["2"].update(change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                publish_book(client, "bucket", KEY, encode(data), expected_etag=None)
+        data, word = jev_book()
+        del word["sense_ranking"]["id"]
+        with self.assertRaises(ValueError):
+            publish_book(client, "bucket", KEY, encode(data), expected_etag=None)
+        self.assertEqual(client.writes, [])
+
+    def test_in_box_offsets_are_positive_canonical_utf16_boundaries(self):
+        for offset in ("0", "1", "3", "-1", "02", "not-a-number"):
+            data, word = jev_book()
+            word["sense_rankings"] = {offset: word["sense_rankings"]["2"]}
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "offset"):
+                validate_book(data, KEY)
+
+    def test_upgrading_legacy_book_keeps_layout_and_preserves_old_bytes(self):
+        old = encode(book("𠮷目"))
+        client = Store(old)
+        data, _ = jev_book()
+        publish_book(client, "bucket", KEY, encode(data),
+                     expected_etag=head_etag(client, "bucket", KEY), require_same_ocr=True)
+        self.assertEqual(client.objects[client.writes[0]], old)
+        self.assertEqual(client.objects[KEY], encode(data))
 
 
 class PublicationTests(unittest.TestCase):

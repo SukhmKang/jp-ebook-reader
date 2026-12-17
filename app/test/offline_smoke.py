@@ -1,4 +1,4 @@
-"""Exercise a production service worker, IndexedDB, PDF.js and an offline lookup.
+"""Exercise the service worker, IndexedDB, PDF.js and offline Jev and dictionary lookups.
 
 Run from the repo root with requirements.txt and Playwright Chromium installed.
     (cd app && VITE_R2_PUBLIC_URL=/fixtures npm run build)
@@ -9,25 +9,49 @@ Set CHROMIUM_EXECUTABLE to use an existing Chromium binary instead.
 
 import io
 import os
+import subprocess
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from PIL import Image
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 
 DIST = Path(__file__).resolve().parents[1] / "dist"
-WORD = {"text": "鞄", "bounding_box": {"x": 15, "y": 10, "w": 90, "h": 150}}
-PAGE = {
-    "width": 120, "height": 180, "full_text": "鞄",
-    "blocks": [{"paragraphs": [{"text": "鞄", "words": [WORD]}]}],
-}
 DICTIONARY = {
     "__meta__": {"version": 4, "sourceSha256": "fixture"},
     "terms": {"鞄": ["1"]},
-    "entries": {"1": {"id": "1", "headword": "鞄", "readings": ["かばん"], "meanings": ["bag"]}},
+    "entries": {"1": {
+        "id": "1", "headword": "鞄", "readings": ["かばん"], "pos": ["n"],
+        "senses": [
+            {"id": "1:1", "pos": ["n"], "glosses": ["bag"]},
+            {"id": "1:2", "pos": ["n"], "glosses": ["briefcase"]},
+        ],
+    }},
 }
+
+
+def ocr_fixture():
+    # The two pages have the same word. Only the first has a saved decision.
+    key = subprocess.check_output(["node", "--input-type=module", "-e", """
+        import { senseKey } from './src/utils/senseSelection.js'
+        console.log(senseKey('fixture', '鞄', 0, '鞄', ['1:1', '1:2']))
+    """], cwd=DIST.parent, text=True).strip()
+    prediction = {
+        "lookupVersion": 3, "target": "鞄", "key": key,
+        "id": "1:2", "score": 0.96, "second": 0.03,
+    }
+    word = {"text": "鞄", "bounding_box": {"x": 15, "y": 10, "w": 90, "h": 150}}
+    pages = [
+        {"width": 120, "height": 180, "full_text": "鞄",
+         "blocks": [{"paragraphs": [{"text": "鞄", "words": [item]}]}]}
+        for item in ({**word, "sense_ranking": prediction}, word)
+    ]
+    return {"pages": pages, "sense_reranker": {
+        "model": "typesafe/jev-1.16", "lookupVersion": 3,
+        "revision": 1, "dictionarySha256": "fixture", "occurrenceCount": 1,
+    }}
 
 
 def pdf(*colors):
@@ -41,6 +65,7 @@ def smoke(browser, origin):
     context = browser.new_context()
     online = True
     dictionary = {}
+    ocr = ocr_fixture()
 
     def route_request(route):
         url = route.request.url
@@ -49,8 +74,7 @@ def smoke(browser, origin):
         elif url.endswith("/jmdict-v4.json"):
             route.fulfill(json=dictionary, headers={"Access-Control-Allow-Origin": "*"})
         elif url.endswith("/offline_book.json"):
-            route.fulfill(json={"pages": [PAGE, PAGE], "sense_reranker": {"lookupVersion": 2}},
-                          headers={"Access-Control-Allow-Origin": "*"})
+            route.fulfill(json=ocr, headers={"Access-Control-Allow-Origin": "*"})
         elif url.startswith(origin):
             route.continue_()
         else:
@@ -105,8 +129,16 @@ def smoke(browser, origin):
             resolve(tokenizer.tokenize('食べた')[0].basic_form)
         })
     })""") == '食べる'
-    page.locator("[data-page-panel] .cursor-pointer").first.click()
-    page.get_by_text("bag", exact=True).wait_for()
+    assert not page.evaluate("navigator.onLine")
+    panels = page.locator("[data-page-panel]")
+    meanings = page.get_by_role("dialog").get_by_role("listitem")
+    # Right-hand page first. Jev must promote the second definition and star it.
+    panels.nth(1).locator(".cursor-pointer").click()
+    expect(meanings).to_have_text(["briefcase★", "bag"])
+    page.get_by_role("button", name="Close dictionary").click()
+    # A different occurrence of the same word must not inherit that star.
+    panels.nth(0).locator(".cursor-pointer").click()
+    expect(meanings).to_have_text(["bag", "briefcase"])
     assert not errors, errors
     context.close()
 

@@ -65,11 +65,11 @@ test('an idiom and its shorter noun remain selectable, while さんが avoids �
   assert.equal(first(tap('しんとしていた', 'しん')).headword, 'しんと')
 })
 
-test('version 2 saved order still wins even for close scores and is tied to the original span', () => {
+test('retired model scores never override contextual readings in cached books', () => {
   const rank = prediction('人', [['人じん0', 0.51], ['人ひと0', 0.49]])
   const match = tap('あの人は', '人', { senseRanking: rank })
-  assert.equal(first(match).contextualSenseId, '人じん0')
-  assert.equal(first(match).readings[0], 'じん')
+  assert.equal(first(match).contextualSenseId, undefined)
+  assert.equal(first(match).readings[0], 'ひと')
   for (const change of [{ target: '別' }, { dictionarySha256: 'different' }, { lookupVersion: 3 }]) {
     const other = tap('あの人は', '人', { senseRanking: { ...rank, ...change } })
     assert.equal(first(other).contextualSenseId, undefined)
@@ -126,13 +126,14 @@ test('older print spellings keep the scanned text while matching modern dictiona
   }
 })
 
-test('a saved ranking follows the fallback glyph when a larger token has no covering match', () => {
+test('a legacy fallback glyph remains usable without the retired star', () => {
   const rank = prediction('人', [['人ひと0', 0.95], ['人じん0', 0.05]], 2)
   const tap = { text: '人', charOffset: 1, paraText: '革人', senseRanking: rank }
   const tokens = [{ start: 0, end: 2, surface_form: '革人', basic_form: '*' }]
   const result = lookupTap(dict, null, tap, tokens)
   assert.equal(result[0].offset, 1)
-  assert.equal(first(result).contextualSenseId, '人ひと0')
+  assert.equal(first(result).contextualSenseId, undefined)
+  assert.equal(result[0].span, '人')
 })
 
 test('a fully contextual lookup keeps やがった ahead of the isolated particle', () => {
