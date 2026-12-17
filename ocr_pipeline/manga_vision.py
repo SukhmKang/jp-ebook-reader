@@ -141,7 +141,7 @@ def parse_items(content, count):
     if not isinstance(items, list) or len(items) != count:
         raise ValueError("Incomplete visual transcription")
     for i, item in enumerate(items, 1):
-        if type(item.get("id")) is not int or item["id"] != i:
+        if not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] != i:
             raise ValueError("Mislabeled crop")
         lines, ruby = item.get("lines"), item.get("ruby")
         if not (isinstance(lines, list) and len(lines) <= 40
@@ -161,17 +161,20 @@ def transcribe(crops, meter, model=MODEL):
             "reasoning": {"effort": "low"}, "provider": {"allow_fallbacks": False}}
         reply = meter.request(payload)
         choice = reply["choices"][0]
-        if choice["finish_reason"] != "stop":
-            raise ValueError("Truncated visual transcription")
         try:
+            if choice["finish_reason"] != "stop":
+                raise ValueError("Truncated visual transcription")
             items = parse_items(choice["message"]["content"], len(ids))
         except (KeyError, TypeError, ValueError):
             # Never shift a later result onto the wrong region. A mislabeled
             # sheet retries in halves, reusing each prior response by hash.
-            if len(ids) <= 1:
-                raise
-            mid = len(ids)//2
-            items = transcribe([crops[i] for i in ids[:mid]], meter, model)
-            items += transcribe([crops[i] for i in ids[mid:]], meter, model)
+            if len(ids) == 1:
+                # A single dense crop may exceed the line or output limit.
+                # Preserve its slot and flag it without trusting any of its text.
+                items = [dict(id=1, lines=[], ruby=[], invalid=True)]
+            else:
+                mid = len(ids)//2
+                items = transcribe([crops[i] for i in ids[:mid]], meter, model)
+                items += transcribe([crops[i] for i in ids[mid:]], meter, model)
         result.extend(items)
     return result

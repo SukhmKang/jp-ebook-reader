@@ -1,6 +1,6 @@
 # Japanese book OCR
 
-For manga, use the separate [manga reconstruction and review pipeline](manga-ocr.md) with the original OCR export. It produces local candidates and an offline review page.
+**Use this workflow for novels and continuous prose.** For manga, follow the [manga reconstruction, review and publication workflow](manga-ocr.md) using the original OCR export. The bulk uploader does not distinguish manga from prose. Avoid running it over a mixed directory.
 
 Run from the repository root with the Python dependencies in `ocr_pipeline/requirements.txt`, Poppler, and the existing `ocr_pipeline/.env` settings. The existing single-book and bulk commands now check and repair OCR automatically. These commands publish completed new books to R2 and skip existing keys.
 

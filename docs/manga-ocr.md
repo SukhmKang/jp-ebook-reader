@@ -4,20 +4,43 @@ This is a local candidate builder. It does not write to R2, deploy the app, run 
 
 ## Prepare one volume on demand
 
-On a configured machine, run from the repository root. Set `BOOK` to the PDF filename without its extension. Keep the original OCR export in `ocr_pipeline/cache/manga/originals/BOOK.json`. Use a fresh copy if the source book has been updated. The PDF, original export, models and API credentials stay out of Git.
+On a configured machine, run from the repository root. Set `BOOK` to the PDF filename without its extension. For a hosted book, use the exact bytes of the original R2 export in `ocr_pipeline/cache/manga/originals/BOOK.json`. Check the PDF edition and page count. Never reprocess a book with `manga: true` blocks as the Google source. For a new manga, run `venv/bin/python ocr_pipeline/ocr_pipeline.py pdfs/BOOK.pdf --local-only` first and use `ocr_pipeline/cache/ocr/BOOK.json` as the source. This may call Google Vision. Keep PDFs, original exports, models and credentials out of Git.
 
-The following uses the paid visual checks. Set `OPENROUTER_API_KEY` in your shell first. The example $20 ceiling includes all previous spending and reservations in this machine's shared validation ledger. Raise the cumulative ceiling deliberately as you prepare more volumes.
+The following uses the paid visual checks. Set `OPENROUTER_API_KEY` in your shell first. The ceiling includes **all** previous spending and reservations in this machine's shared ledger. Check the current total first and set `LIMIT` to an authorized cumulative dollar amount above it.
 
 ```sh
 BOOK=jojo_3
 M=ocr_pipeline/cache/manga
+if [ -f "$M/paid/spend.sqlite" ]; then
+  sqlite3 -readonly "$M/paid/spend.sqlite" 'SELECT COALESCE(SUM(nano),0)/1e9 FROM calls;'
+fi
 "$M/tools/bin/python" ocr_pipeline/manga_pipeline.py \
   --pdf "pdfs/$BOOK.pdf" --source "$M/originals/$BOOK.json" \
   --output "$M/runs/$BOOK" --recognizer-python venv-reranker/bin/python \
-  --vision --budget 20
+  --vision --budget "${LIMIT:?Set the cumulative USD ceiling first}"
 ```
 
-Open `ocr_pipeline/cache/manga/runs/BOOK/review.html` to check the result. For local-only processing, omit both `--vision` and `--budget` and use a separate output folder. Preparing one volume leaves the hosted reader unchanged. Run [sense selection](sense-reranking.md) on the approved candidate before publishing. The sense-only `--from-r2` command reads the old hosted OCR and cannot publish a locally reconstructed book.
+Open `ocr_pipeline/cache/manga/runs/BOOK/review.html` to check the result. For local-only processing, omit both `--vision` and `--budget` and use a separate output folder. Preparing one volume leaves the hosted reader unchanged.
+
+## Score and publish a reviewed volume
+
+Check flagged regions against the scans, especially overlapping columns, missing handwritten lines and ruby. Keep reviewed corrections in a separate `BOOK.json` and set `CANDIDATE` to that file if needed. Update word boxes, paragraph, block and page text together. Run [sense selection](sense-reranking.md) on this exact file. The sense-only `--from-r2` option reads the old hosted OCR. Leave both `--from-r2` and `--upload` off here.
+
+```sh
+RUN="$M/runs/$BOOK"
+CANDIDATE="$RUN/candidate/$BOOK.json"
+RANKED="$M/runs/ranked/$BOOK.json"
+venv/bin/python rerank_ocr.py "$CANDIDATE"   # offline estimate
+# With permission to send passages to Jev and a suitable per-run budget
+venv/bin/python rerank_ocr.py "$CANDIDATE" --output-dir "$M/runs/ranked" --apply --budget-usd 2
+node app/scripts/audit_manga.js "$RANKED"
+node app/scripts/audit_senses.js "$RANKED"
+venv/bin/python ocr_pipeline/publish_manga.py --run "$RUN" --candidate "$CANDIDATE" --ranked "$RANKED"
+```
+
+The last command only reads R2. It checks for a full run, matching reviewed text and positions, embedded Jev decisions and an unchanged live source. For a first publication add `--new` to require an absent key. Check real taps in a cold offline reader. When authorized to publish, repeat the last command with `--apply`. It backs up the old bytes under `backups/pre-manga/<sha256>/BOOK.json`, conditionally writes the root JSON and verifies the result. Verify the reader's public URL serves the reviewed bytes too. No PDF upload or reader deployment is needed.
+
+Check prose afterwords separately. Dense vertical text may span two tiers within a single region. Read the entire upper tier before starting the lower one. If a response is truncated or malformed even after splitting a sheet down to a single crop, the pipeline discards that response and flags the region with `invalid-transcript`. Inspect it manually in the review before publishing.
 
 ## What runs
 

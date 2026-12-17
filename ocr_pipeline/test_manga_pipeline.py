@@ -10,7 +10,7 @@ from unittest.mock import patch
 from PIL import Image, ImageDraw
 
 from book_store import validate_page, _same_source
-from manga_layout import rebuild, regions, _common_ruby, _separate_rows
+from manga_layout import rebuild, regions, reading_lines, text, _common_ruby, _separate_rows
 from manga_pipeline import page_numbers
 from manga_review import write_review
 from manga_vision import Meter, parse_items, transcribe, MODEL
@@ -36,6 +36,15 @@ ONE = [{"kind": "speech", "box": [1000, 1000, 8000, 8000], "score": .95}]
 
 
 class ReconstructionTests(unittest.TestCase):
+    def test_afterword_reads_whole_upper_tier_before_lower(self):
+        words = [word(char, x, top + 20 * i) for x in (0, 40, 80, 120)
+                 for top, char in ((0, "上"), (260, "下")) for i in range(10)]
+        lines = reading_lines(words, False)
+        self.assertEqual([text(line) for line in lines], ["上"*10]*4 + ["下"*10]*4)
+        # An ordinary vertical column spanning that gap prevents a split.
+        words.extend(word("中", 160, y) for y in range(0, 460, 20))
+        self.assertEqual(len(reading_lines(words, False)), 5)
+
     def test_join_split_bicycle_and_keep_source(self):
         p = page([word("車", 60, 30)], [word("自転", 90, 30, h=41)])
         p["blocks"][0]["paragraphs"][0]["words"][0]["sense_ranking"] = {"target": "車"}
@@ -137,6 +146,23 @@ class WorkflowTests(unittest.TestCase):
                 content = json.dumps(dict(items=[item(str(self.calls))]))
                 return {"choices": [{"finish_reason": "stop", "message": {"content": content}}]}
         self.assertEqual([r["lines"] for r in transcribe([IMG, IMG], Fake())], [["2"], ["3"]])
+
+    def test_bad_singleton_is_flagged_without_losing_source_or_shifting_next_crop(self):
+        class Fake:
+            replies = iter([("length", []), ("stop", [item("文" * 199)]), ("stop", [item("次")])])
+
+            def request(self, payload):
+                reason, items = next(self.replies)
+                content = json.dumps(dict(items=items))
+                return {"choices": [{"finish_reason": reason, "message": {"content": content}}]}
+
+        bad, good = transcribe([IMG, IMG], Fake())
+        self.assertEqual(bad["lines"], [])
+        self.assertEqual(good["lines"], ["次"])
+        source = page([word("靴", 60, 30)])
+        result, report = rebuild(source, IMG, ONE, lambda s: set(), [bad], [item("鞄")])
+        self.assertEqual(result["full_text"], "靴")
+        self.assertIn("invalid-transcript", report["regions"][0]["issues"])
 
     def test_reservation_survives_interruption(self):
         with tempfile.TemporaryDirectory() as temp:

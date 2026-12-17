@@ -1,0 +1,13 @@
+# Reader maintenance
+
+## Choose the OCR pipeline by book type
+
+Inspect a few interior pages if the format is unclear. The PDF extension and Japanese writing direction alone do not distinguish manga from novels.
+
+- **Manga** (panels, balloons, illustrated dialogue) → [manga workflow](docs/manga-ocr.md). Use `ocr_pipeline/manga_pipeline.py` on the matching PDF and original Google OCR JSON. Review reading order, handwritten asides and furigana against the scans. Score the **reviewed local candidate** with `rerank_ocr.py` and publish with `ocr_pipeline/publish_manga.py`. A new manga without OCR needs the local Google pass below as input first. Never feed an already reconstructed export back into the pipeline.
+- **Novels and continuous prose** → [prose workflow](docs/ocr-pipeline.md). For a new book start with `venv/bin/python ocr_pipeline/ocr_pipeline.py pdfs/BOOK.pdf --local-only`. For a hosted novel add `--repair-existing`. Use `--rerank-senses` with an approved budget to embed Jev decisions.
+- **Sense-only updates** → [Jev workflow](docs/sense-reranking.md). `rerank_ocr.py --from-r2` scores the currently hosted text. It cannot pick up local OCR changes.
+
+Work from the repository root. Do not run `bulk_ocr_upload.py` across mixed books. It uses the prose pipeline and can publish directly. Check scope and budget before paid calls or R2 writes. `--local-only` suppresses publication, but Google Vision or Jev can still receive data.
+
+Keep PDFs, credentials, local caches and review images out of Git. Preserve offline use. Dictionary lookup, furigana tap targets and saved sense decisions must work after a cold offline restart. Run the relevant reader audits before publishing, verify the R2 readback and retain the prior export for rollback.

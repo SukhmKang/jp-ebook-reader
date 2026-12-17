@@ -135,6 +135,26 @@ def text(words):
     return "".join(w["text"] for w in words)
 
 
+def reading_lines(words, across):
+    """A single detector box can enclose both tiers of a vertical afterword."""
+    if across or len(words) < 80:
+        return columns(words, across)
+    # Look for a full-width gap in dense text. Ordinary spacing between
+    # words, or a break in just one column, must not reset reading order.
+    pitch = median(w["bounding_box"]["w"] for w in words)
+    ordered = sorted(words, key=lambda w: rect(w)[1])
+    bottom = 0
+    for i, word in enumerate(ordered):
+        _, y, _, v = rect(word)
+        if y - bottom > 2 * pitch and 40 <= i <= len(ordered) - 40:
+            upper, lower = ordered[:i], ordered[i:]
+            a, b = columns(upper, False), columns(lower, False)
+            if min(len(a), len(b)) >= 4:
+                return a + b
+        bottom = max(bottom, v)
+    return columns(words, False)
+
+
 def main_chars(s):
     return "".join(c for c in normalize("NFKC", s) if c.isalnum() or c in "々ー")
 
@@ -556,13 +576,15 @@ def rebuild(page, image, detections, readings, first=None, second=None, local=No
         region = targets[idx] if idx < len(targets) else None
         source = [w for w in groups[idx] if id(w) not in removed]
         across = horizontal(source)
-        words = [w for line in columns(source, across) for w in line] if region else source
+        words = [w for line in reading_lines(source, across) for w in line] if region else source
         before = text(words)
         issues = set()
         verified = []
         decision = "geometry"
         if region:
             a, b = [r[idx] if r else None for r in (first, second)]
+            if any(item and item.get("invalid") for item in (a, b)):
+                issues.add("invalid-transcript")
             local_text = local[idx] if local else ""
             if a and b:
                 verified = list(_common_ruby(a["ruby"], b["ruby"]))
