@@ -74,6 +74,9 @@ export function needsLookupMigration(book) {
 
 export function shouldRefreshOcr(book, pages, pageCount, now = Date.now()) {
   if (pages?.length !== pageCount || needsLookupMigration(book)) return true
+  // Ranking runs can finish after the PDF was imported. An unranked copy
+  // with a server timestamp can check for them with a one-byte range GET.
+  if (book.ocrModifiedAt && (book.senseReranker?.lookupVersion ?? 0) < LOOKUP_VERSION) return true
   return now - (book.ocrCheckedAt ?? 0) >= 24 * 60 * 60 * 1000
 }
 

@@ -86,6 +86,19 @@ test('skip repeated large OCR downloads, refresh missing and incompatible copies
   assert.equal(shouldRefreshOcr(v3, pages, 528, 2 * day), true)
 })
 
+test('new stars can arrive the same day without changing the OCR revision', () => {
+  const pages = [{ width: 120, full_text: '声' }]
+  const book = { ocrCheckedAt: 5000, ocrCheckedLookupVersion: 3, ocrModifiedAt: 4000, ocrRevision: 2 }
+  const senseReranker = { lookupVersion: 3, model: 'typesafe/jev-1.16', revision: 1, dictionarySha256: 'sha' }
+  const ranked = { pages: [{ ...pages[0], height: 240 }], senseReranker, ocrRevision: 2 }
+  for (const version of [0, 2]) {
+    const cached = version ? { ...book, senseReranker: { lookupVersion: version } } : book
+    assert.equal(shouldRefreshOcr(cached, pages, 1, 5001), true)
+    assert.equal(canReplaceOcr(ranked, pages, 1, version, 2), true)
+  }
+  assert.equal(shouldRefreshOcr({ ...book, senseReranker }, pages, 1, 5001), false)
+})
+
 test('one-byte GET avoids large downloads until the R2 file changes', async (t) => {
   const when = Date.UTC(2026, 11, 16)
   const headers = { 'Last-Modified': new Date(when).toUTCString() }

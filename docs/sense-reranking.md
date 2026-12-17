@@ -36,7 +36,7 @@ A tap on part of a compound may show the full expression first. Shorter readings
 
 ## Migration and publication
 
-Deploy the v3-capable reader before publishing v3 books. Earlier exports remain readable, with v2 predictions ignored by the new reader. The first online open checks older imports even if an old reader recorded a newer timestamp. Later refreshes normally use a daily one-byte GET. The cached PDF and dictionary remain available offline.
+Deploy the v3-capable reader before publishing v3 books. Earlier exports remain readable, with v2 predictions ignored by the new reader. The first online open checks older imports even if an old reader recorded a newer timestamp. Until a book has v3 predictions, the reader uses its saved server timestamp to check for updates with a one-byte GET when you open the book, reconnect or return to the reader. Ranked books normally check once a day. The cached PDF, dictionary and saved predictions remain available offline.
 
 Publish only after reviewing the local output and verifying the source. The following command can call Jev for cache misses and **writes to R2**.
 

@@ -120,30 +120,32 @@ function useOcr(book, pageCount, pdfFile) {
   useEffect(() => {
     if (!pageCount) return
     let cancelled = false
-    async function load() {
-      const cached = await restoreOcrRepairs(book.id, await getOcr(book.id))
-      if (cancelled) return
-      setPages(applyOcrCorrections(book.id, cached))
-      if (pdfFile && pdfFile.name.replace(/\.pdf$/i, '') !== book.id) return
-      if (!navigator.onLine || !shouldRefreshOcr(book, cached, pageCount)) return
+    let checking = false
+    let current = book
+    let cached
+    let ready = false
 
-      const version = book.senseReranker?.lookupVersion ?? 0
+    async function refresh() {
+      const version = current.senseReranker?.lookupVersion ?? 0
       // Prefer the server timestamp so clock skew on the device won't
       // suppress updates. Older imports only recorded local timestamps.
-      const migrating = needsLookupMigration(book)
+      const migrating = needsLookupMigration(current)
       const since = !migrating && cached?.length === pageCount
-        ? book.ocrModifiedAt ?? book.ocrCheckedAt ?? book.importedAt : 0
+        ? current.ocrModifiedAt ?? current.ocrCheckedAt ?? current.importedAt : 0
       const fresh = await fetchOcrJson(book.id, since)
       if (cancelled) return
       // Remember the last file examined even if no upgrade applies. This
       // keeps a republished, identical file from downloading every day.
       const updated = {
-        ...book, ocrCheckedAt: Date.now(), ocrCheckedLookupVersion: LOOKUP_VERSION,
-        ocrModifiedAt: fresh?.ocrModifiedAt ?? book.ocrModifiedAt,
+        ...current, ocrCheckedAt: Date.now(), ocrCheckedLookupVersion: LOOKUP_VERSION,
+        ocrModifiedAt: fresh?.ocrModifiedAt ?? current.ocrModifiedAt,
       }
-      if (!canReplaceOcr(fresh, cached, pageCount, version, book.ocrRevision,
-        book.senseReranker?.revision, migrating)) {
-        if (cached?.length === pageCount) await saveBook(updated)
+      if (!canReplaceOcr(fresh, cached, pageCount, version, current.ocrRevision,
+        current.senseReranker?.revision, migrating)) {
+        if (cached?.length === pageCount) {
+          await saveBook(updated)
+          current = updated
+        }
         return
       }
       const restored = await restoreOcrRepairs(book.id, fresh.pages)
@@ -151,21 +153,42 @@ function useOcr(book, pageCount, pdfFile) {
       setPages(applyOcrCorrections(book.id, restored))
       // If a newly selected PDF has a different number of pages, persist
       // it only once the matching OCR is available to save alongside it.
-      await saveBookData(
-        {
-          ...updated, pageCount, senseReranker: fresh.senseReranker,
-          ocrRevision: fresh.ocrRevision,
-        },
-        fresh.pages,
-        pageCount !== book.pageCount ? pdfFile : null,
-      )
-      if (pageCount !== book.pageCount && pdfFile) forgetPdf(book.id)
+      const next = { ...updated, pageCount, senseReranker: fresh.senseReranker, ocrRevision: fresh.ocrRevision }
+      const replacement = pageCount !== current.pageCount ? pdfFile : null
+      await saveBookData(next, fresh.pages, replacement)
+      if (replacement) forgetPdf(book.id)
+      current = next
+      cached = restored
     }
 
+    function checkForUpdates() {
+      if (!ready || cancelled || checking || !navigator.onLine || document.hidden ||
+          !shouldRefreshOcr(current, cached, pageCount)) return
+      checking = true
+      refresh().catch(() => {
+        // Stay readable offline and retry on reconnect or return to the reader.
+      }).finally(() => { checking = false })
+    }
+
+    async function load() {
+      cached = await restoreOcrRepairs(book.id, await getOcr(book.id))
+      if (cancelled) return
+      setPages(applyOcrCorrections(book.id, cached))
+      if (pdfFile && pdfFile.name.replace(/\.pdf$/i, '') !== book.id) return
+      ready = true
+      checkForUpdates()
+    }
+
+    window.addEventListener('online', checkForUpdates)
+    document.addEventListener('visibilitychange', checkForUpdates)
     load().catch(() => {
       // A missing update must never block offline reading or erase local OCR.
     })
-    return () => { cancelled = true }
+    return () => {
+      cancelled = true
+      window.removeEventListener('online', checkForUpdates)
+      document.removeEventListener('visibilitychange', checkForUpdates)
+    }
   }, [book, pageCount, pdfFile])
 
   async function repairPage(index, file) {
