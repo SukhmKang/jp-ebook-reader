@@ -5,7 +5,7 @@ import { useKuromoji } from '../hooks/useKuromoji'
 import { useDict } from '../hooks/useDict'
 import { useExplanation } from '../hooks/useExplanation'
 import { useLookupTrial } from '../hooks/useLookupTrial'
-import { explainInJapanese } from '../utils/openai'
+import { explainPassageInJapanese } from '../utils/openai'
 import { isExcluded, setExcluded } from '../utils/trial.js'
 import PenButton from './PenButton'
 
@@ -107,15 +107,47 @@ function Definitions({ match, onExpand }) {
   )
 }
 
-function Explain({ tap, storyContext, onExplain }) {
+function PassagePreview({ passage: { paraText, focus } }) {
+  const [expanded, setExpanded] = useState(false)
+  // The focus uses JS string offsets. Trim only the display, by whole
+  // characters on each side, keeping this occurrence in view.
+  const before = Array.from(paraText.slice(0, focus?.start ?? 0))
+  const after = Array.from(paraText.slice(focus?.end ?? 0))
+  const long = before.length + after.length > 44
+  const compact = long && !expanded
+  return (
+    <div role="group" aria-label="説明する文" className="flex items-start gap-2 mb-2">
+      <p lang="ja"
+        className="flex-1 min-w-0 text-sm leading-relaxed whitespace-pre-wrap break-words text-[var(--paper-dim)]">
+        {compact && before.length > 22 ? '…' + before.slice(-22).join('') : before.join('')}
+        {focus && (
+          <mark className="rounded-sm bg-[var(--vermillion-soft)] text-[#f0b487]">
+            {paraText.slice(focus.start, focus.end)}
+          </mark>
+        )}
+        {compact && after.length > 22 ? after.slice(0, 22).join('') + '…' : after.join('')}
+      </p>
+      {long && (
+        <PenButton onPress={() => setExpanded(!expanded)} aria-expanded={expanded}
+          className="shrink-0 px-2 text-xs text-[#e49979]">
+          {expanded ? '折りたたむ' : '全文を見る'}
+        </PenButton>
+      )}
+    </div>
+  )
+}
+
+function Explain({ getExplanation, start, span, editing, onExplain }) {
   const [prompt, setPrompt] = useState('')
   const [showPrompt, setShowPrompt] = useState(false)
   const [online, setOnline] = useState(navigator.onLine)
+  const passage = useMemo(() => online ? getExplanation(start, span) : null,
+    [getExplanation, online, start, span])
   const send = useCallback((question, append, signal) =>
-    explainInJapanese(tap.paraText, tap.pageText ?? null, append, question, storyContext, signal),
-  [tap, storyContext])
+    explainPassageInJapanese(passage, append, question, signal), [passage])
   const { explain, explaining, explanation, error } = useExplanation(send)
   function requestExplanation() {
+    if (!passage || editing || explaining) return
     onExplain()
     explain(showPrompt ? prompt : '')
   }
@@ -130,8 +162,10 @@ function Explain({ tap, storyContext, onExplain }) {
   }, [])
 
   if (!online) return <p className="text-xs mt-3 text-[var(--paper-dim)]">Explanations require a connection.</p>
+  if (!passage) return <p className="text-xs mt-3 text-[var(--paper-dim)]">No passage available for this lookup.</p>
   return (
     <div className="mt-3">
+      <PassagePreview passage={passage} />
       {/* Keep the optional handwriting target away from ordinary Pencil taps. */}
       {showPrompt && (
         <input
@@ -140,6 +174,7 @@ function Explain({ tap, storyContext, onExplain }) {
           aria-label="気になる点（任意）"
           placeholder="気になる点（任意）"
           value={prompt}
+          disabled={editing}
           onChange={e => setPrompt(e.target.value)}
           onKeyDown={e => {
             if (e.key === 'Enter' && !e.nativeEvent.isComposing && !explaining) requestExplanation()
@@ -150,7 +185,7 @@ function Explain({ tap, storyContext, onExplain }) {
       <div className="flex gap-2">
         <PenButton
           onPress={requestExplanation}
-          disabled={explaining}
+          disabled={editing || explaining}
           className="text-sm disabled:opacity-50 px-3 py-2 rounded-sm flex-1 font-display border text-[#e49979]"
         >
           {explaining ? 'やさしく説明中…' : 'やさしく説明'}
@@ -158,7 +193,8 @@ function Explain({ tap, storyContext, onExplain }) {
         <PenButton
           onPress={() => setShowPrompt(!showPrompt)}
           aria-expanded={showPrompt}
-          className="px-2 text-sm text-[var(--paper-dim)]"
+          disabled={editing}
+          className="px-2 text-sm text-[var(--paper-dim)] disabled:opacity-50"
         >
           {showPrompt ? '質問を閉じる' : '質問を追加'}
         </PenButton>
@@ -173,7 +209,7 @@ function Explain({ tap, storyContext, onExplain }) {
   )
 }
 
-export default function DictPopup({ tap, storyContext, onClose }) {
+export default function DictPopup({ tap, getExplanation, onClose }) {
   const { tokenizer, failed: tokenizerFailed, retry: retryTokenizer } = useKuromoji()
   const { lookup, ready, error, retry } = useDict()
   const [target, setTarget] = useState(tap)
@@ -310,7 +346,8 @@ export default function DictPopup({ tap, storyContext, onClose }) {
             <p className="mt-3 text-sm">No match. Change the starting character or edit the scanned text.</p>
           )}
           {ready && !target.manual && (
-            <Explain tap={tap} storyContext={storyContext} onExplain={() => trial.mark('explain')} />
+            <Explain key={`explain:${start}:${span}`} getExplanation={getExplanation} start={start} span={span}
+              editing={edit !== null} onExplain={() => trial.mark('explain')} />
           )}
         </div>
       </div>

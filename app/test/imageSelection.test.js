@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
-import { compressSpreadCrop, imageBounds, pageCropLayers, selectionRect, sourceCropRect } from '../src/utils/imageSelection.js'
+import { compressSpreadCrop, imageBounds, pageCropLayers, selectedPageRegions, selectionRect, sourceCropRect } from '../src/utils/imageSelection.js'
 
 const imageRect = { offsetX: 100, offsetY: 50, width: 600, height: 800 }
 
@@ -45,6 +45,20 @@ test('a selection within one page excludes the facing page', () => {
   ]
   const selection = selectionRect({ x: 100, y: 100 }, { x: 300, y: 300 }, imageBounds(pages))
   assert.equal(pageCropLayers(selection, pages).length, 1)
+})
+
+test('crop metadata follows reading order and excludes gaps and letterboxing', () => {
+  const left = { offset: 1, rect: { offsetX: 10, offsetY: 50, width: 100, height: 200 } }
+  const right = { offset: 0, rect: { offsetX: 120, offsetY: 0, width: 200, height: 300 } }
+  const both = { x: 85, y: 0, width: 85, height: 150 }
+  assert.deepEqual(selectedPageRegions(both, [left, right]), [
+    { offset: 0, x: 0, y: 0, width: 0.25, height: 0.5 },
+    { offset: 1, x: 0.75, y: 0, width: 0.25, height: 0.5 },
+  ])
+  const one = { x: 10, y: 150, width: 50, height: 100 }
+  const region = { x: 0, y: 0.5, width: 0.5, height: 0.5 }
+  assert.deepEqual(selectedPageRegions(one, [left, right]), [{ offset: 1, ...region }])
+  assert.deepEqual(selectedPageRegions(one, [{ ...left, offset: 0 }]), [{ offset: 0, ...region }])
 })
 
 test('the AI image contains both selected page regions', () => {

@@ -47,8 +47,8 @@ export function imageBounds(pages) {
   return { offsetX: left, offsetY: top, width: right - left, height: bottom - top }
 }
 
-export function pageCropLayers(selection, pages) {
-  return pages.flatMap(({ image, rect }) => {
+function clippedPages(selection, pages) {
+  return pages.flatMap(({ image, rect, offset }) => {
     const left = Math.max(selection.x, rect.offsetX)
     const top = Math.max(selection.y, rect.offsetY)
     const right = Math.min(selection.x + selection.width, rect.offsetX + rect.width)
@@ -56,17 +56,33 @@ export function pageCropLayers(selection, pages) {
     if (right <= left || bottom <= top) return []
 
     const visible = { x: left, y: top, width: right - left, height: bottom - top }
-    return [{
-      image,
-      source: sourceCropRect(visible, rect, image.naturalWidth, image.naturalHeight),
-      destination: {
-        x: left - selection.x,
-        y: top - selection.y,
-        width: visible.width,
-        height: visible.height,
-      },
-    }]
+    return [{ image, rect, offset, visible }]
   })
+}
+
+// Use the same clipped geometry as the JPEG. OCR and PDF image resolutions
+// need not match, and the left panel is the later page in reading order.
+export function selectedPageRegions(selection, pages) {
+  return clippedPages(selection, pages).map(({ rect, offset, visible }) => ({
+    offset,
+    x: (visible.x - rect.offsetX) / rect.width,
+    y: (visible.y - rect.offsetY) / rect.height,
+    width: visible.width / rect.width,
+    height: visible.height / rect.height,
+  })).sort((a, b) => a.offset - b.offset)
+}
+
+export function pageCropLayers(selection, pages) {
+  return clippedPages(selection, pages).map(({ image, rect, visible }) => ({
+    image,
+    source: sourceCropRect(visible, rect, image.naturalWidth, image.naturalHeight),
+    destination: {
+      x: visible.x - selection.x,
+      y: visible.y - selection.y,
+      width: visible.width,
+      height: visible.height,
+    },
+  }))
 }
 
 export function compressSpreadCrop(selection, pages, maxDimension = 1600) {

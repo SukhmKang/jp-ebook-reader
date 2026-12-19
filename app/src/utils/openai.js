@@ -67,12 +67,11 @@ async function streamExplanation(body, onChunk, signal) {
   }
 }
 
-export function explainInJapanese(paraText, pageContext, onChunk, userPrompt = '', storyContext = '', signal) {
-  // Normally the visible page already appears in the recent story. Keep the
-  // full selected passage even when a long page falls outside this window.
-  const recent = Array.from(storyContext || '').slice(-3000).join('')
-  const page = pageContext && !recent.includes(pageContext) ? pageContext : ''
-  return streamExplanation({ paraText, pageContext: page, userPrompt, storyContext: recent }, onChunk, signal)
+export function explainPassageInJapanese(passage, onChunk, userPrompt = '', signal) {
+  // Only send the passage shown in the popup and its bounded context. A tap
+  // itself includes OCR boxes and predictions that never leave the reader.
+  const { paraText, focus, storyContext, followingContext } = passage
+  return streamExplanation({ paraText, focus, storyContext, followingContext, userPrompt }, onChunk, signal)
 }
 
 export function explainImageInJapanese(imageData, onChunk, userPrompt = '', storyContext = '', signal) {

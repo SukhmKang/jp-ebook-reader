@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import WordOverlay from './WordOverlay'
-import { compressSpreadCrop, imageBounds, selectionRect } from '../utils/imageSelection'
+import { compressSpreadCrop, imageBounds, selectedPageRegions, selectionRect } from '../utils/imageSelection'
 
 function getContainedRect(containerW, containerH, naturalW, naturalH) {
   if (!naturalW || !naturalH) return null
@@ -21,7 +21,7 @@ function getContainedRect(containerW, containerH, naturalW, naturalH) {
   return { width: renderedW, height: renderedH, offsetX, offsetY }
 }
 
-function PagePanel({ imageData, ocrPage, onWordTap, single = false }) {
+function PagePanel({ imageData, ocrPage, onWordTap, single = false, offset = 0 }) {
   const containerRef = useRef(null)
   const imgRef = useRef(null)
   const [imageRect, setImageRect] = useState(null)
@@ -47,7 +47,7 @@ function PagePanel({ imageData, ocrPage, onWordTap, single = false }) {
   return (
     <div
       ref={containerRef}
-      data-page-panel
+      data-page-panel={offset}
       className={`relative h-full ${single ? 'w-full' : 'min-w-0'}`}
     >
       {imageData ? (
@@ -62,7 +62,7 @@ function PagePanel({ imageData, ocrPage, onWordTap, single = false }) {
       ) : (
         <div className="h-full aspect-[2/3] bg-zinc-900" />
       )}
-      <WordOverlay ocrPage={ocrPage} imageRect={imageData ? imageRect : null} onWordTap={onWordTap} />
+      <WordOverlay ocrPage={ocrPage} imageRect={imageData ? imageRect : null} onWordTap={tap => onWordTap(tap, offset)} />
     </div>
   )
 }
@@ -99,6 +99,7 @@ export default function PageSpread({
       )
       return [{
         image,
+        offset: Number(panel.dataset.pagePanel),
         rect: {
           offsetX: panelBounds.left - spreadBounds.left + contained.offsetX,
           offsetY: panelBounds.top - spreadBounds.top + contained.offsetY,
@@ -143,7 +144,12 @@ export default function PageSpread({
     const completed = selectionRect(active.start, localPoint(event), active.bounds)
     dragRef.current = null
     setDrag(null)
-    if (completed) onImageSelect?.(compressSpreadCrop(completed, active.pages))
+    if (completed) {
+      onImageSelect?.(
+        compressSpreadCrop(completed, active.pages),
+        selectedPageRegions(completed, active.pages),
+      )
+    }
     setTimeout(() => { suppressClickRef.current = false }, 100)
   }
 
@@ -194,7 +200,7 @@ export default function PageSpread({
     >
       <div className={`flex h-full max-w-full ${singlePage ? 'w-full' : ''}`}>
         {!singlePage && (
-          <PagePanel imageData={leftImage} ocrPage={leftOcr} onWordTap={tap => onWordTap(tap, 1)} />
+          <PagePanel offset={1} imageData={leftImage} ocrPage={leftOcr} onWordTap={onWordTap} />
         )}
         <PagePanel imageData={rightImage} ocrPage={rightOcr} onWordTap={onWordTap} single={singlePage} />
       </div>

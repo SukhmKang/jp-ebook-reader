@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useBookReader } from '../hooks/useBook'
 import { useOrientation } from '../hooks/useOrientation'
 import { useKuromoji } from '../hooks/useKuromoji'
@@ -13,7 +13,8 @@ import {
   spreadState,
 } from '../utils/spreadPagination'
 import { missingPage } from '../utils/ocrRepair'
-import { buildStoryContext } from '../utils/storyContext'
+import { createExplanationSelector } from '../utils/explanationPassage'
+import { imageStoryContext } from '../utils/imageStoryContext'
 
 function getProgress(bookId) {
   try {
@@ -54,10 +55,6 @@ export default function Reader({ book, onBack }) {
     landscape,
   )
   const missing = !needsPdf && !pdfMismatch ? missingPage(ocrPages, pageIndex, lastVisiblePage) : null
-  const storyContext = useMemo(
-    () => buildStoryContext(ocrPages, lastVisiblePage),
-    [ocrPages, lastVisiblePage],
-  )
 
   const pageDisplay = `${pageIndex + 1}${lastVisiblePage > pageIndex ? `–${lastVisiblePage + 1}` : ''} / ${totalPages}`
 
@@ -117,8 +114,14 @@ export default function Reader({ book, onBack }) {
   }
 
   const handleWordTap = useCallback((tap, offset = 0) => {
-    setPopup({ ...tap, bookId: book.id, pageNumber: pageIndex + offset + 1 })
-  }, [book.id, pageIndex])
+    // Freeze the tap's own page and OCR revision while the sheet is open.
+    // Rotating the device can change both ends of the visible spread.
+    const index = pageIndex + offset
+    setPopup({
+      tap: { ...tap, bookId: book.id, pageNumber: index + 1 },
+      getExplanation: createExplanationSelector(ocrPages, index, tap),
+    })
+  }, [book.id, pageIndex, ocrPages])
 
   function handlePdfSelect(e) {
     const file = e.target.files?.[0]
@@ -196,9 +199,9 @@ export default function Reader({ book, onBack }) {
           rightOcr={rightOcr}
           leftOcr={leftOcr}
           onWordTap={handleWordTap}
-          onImageSelect={(imageData) => {
+          onImageSelect={(imageData, regions) => {
             setPopup(null)
-            setImageExplanation(imageData)
+            setImageExplanation({ imageData, storyContext: imageStoryContext(ocrPages, pageIndex, regions) })
             setImageSelectMode(false)
           }}
           selectionMode={imageSelectMode}
@@ -281,13 +284,13 @@ export default function Reader({ book, onBack }) {
       </div>
 
       {popup && (
-        <DictPopup tap={popup} storyContext={storyContext} onClose={() => setPopup(null)} />
+        <DictPopup tap={popup.tap} getExplanation={popup.getExplanation} onClose={() => setPopup(null)} />
       )}
 
       {imageExplanation && (
         <ImageExplainPopup
-          imageData={imageExplanation}
-          storyContext={storyContext}
+          imageData={imageExplanation.imageData}
+          storyContext={imageExplanation.storyContext}
           onClose={() => setImageExplanation(null)}
         />
       )}

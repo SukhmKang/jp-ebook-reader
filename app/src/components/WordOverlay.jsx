@@ -14,10 +14,7 @@ export default function WordOverlay({ ocrPage, imageRect, onWordTap }) {
     const tap = hitTest(targets, x, y, scaleX, scaleY)
     if (!tap) return
     event.stopPropagation()
-    const pageText = ocrPage.blocks
-      .flatMap((block) => block.paragraphs?.map((p) => p.text) ?? [])
-      .join('\n')
-    onWordTap({ ...tap, pageText })
+    onWordTap(tap)
   }
 
   return <div className="absolute inset-0 cursor-pointer" onClick={handleClick} />

@@ -19,5 +19,6 @@ test('uses only the configured recent page window', () => {
 
 test('keeps the newest context when capped', () => {
   const context = buildStoryContext([page('old text'), page('new text')], 1, 12, 16)
-  assert.equal(context, '[Page 2]\nnew tex')
+  assert.equal(context, '[Page 2]\new text')
+  assert.equal(buildStoryContext([page('a𠮷終')], 0, 1, 11), '[Page 1]\n終')
 })

@@ -22,7 +22,8 @@ export function buildStoryContext(pages, currentPageIndex, lookback = 12, maxCha
     const label = `[Page ${index + 1}]\n`
     const available = Math.max(0, remaining - label.length)
     if (!available) break
-    const excerpt = text.slice(0, available)
+    const excerpt = text.slice(-available).replace(/^[\uDC00-\uDFFF]/, '')
+    if (!excerpt) break
     sections.unshift(`${label}${excerpt}`)
     remaining -= label.length + excerpt.length + 2
   }
