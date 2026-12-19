@@ -116,9 +116,9 @@ export default function Reader({ book, onBack }) {
     setEditingPage(false)
   }
 
-  const handleWordTap = useCallback((tap) => {
-    setPopup(tap)
-  }, [])
+  const handleWordTap = useCallback((tap, offset = 0) => {
+    setPopup({ ...tap, bookId: book.id, pageNumber: pageIndex + offset + 1 })
+  }, [book.id, pageIndex])
 
   function handlePdfSelect(e) {
     const file = e.target.files?.[0]

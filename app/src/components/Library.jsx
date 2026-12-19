@@ -4,6 +4,7 @@ import { useDict } from '../hooks/useDict'
 import { deleteBook, getPage } from '../db'
 import { LOOKUP_VERSION } from '../utils/senseSelection'
 import { fetchOcrJson } from '../utils/r2'
+import TrialPanel from './TrialPanel'
 
 // Begin downloading on import so a reader can go offline before the first tap.
 function DictionaryStatus() {
@@ -121,6 +122,7 @@ export default function Library({ onOpenBook }) {
       </header>
 
       <main className="mx-auto max-w-6xl px-5 py-6 sm:px-8">
+        <TrialPanel />
         {importing && (
           <div className="mb-6 max-w-md">
             <div className="h-1 rounded-full overflow-hidden" style={{ background: 'var(--ink-line)' }}>

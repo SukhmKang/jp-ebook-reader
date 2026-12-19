@@ -194,7 +194,7 @@ export default function PageSpread({
     >
       <div className={`flex h-full max-w-full ${singlePage ? 'w-full' : ''}`}>
         {!singlePage && (
-          <PagePanel imageData={leftImage} ocrPage={leftOcr} onWordTap={onWordTap} />
+          <PagePanel imageData={leftImage} ocrPage={leftOcr} onWordTap={tap => onWordTap(tap, 1)} />
         )}
         <PagePanel imageData={rightImage} ocrPage={rightOcr} onWordTap={onWordTap} single={singlePage} />
       </div>

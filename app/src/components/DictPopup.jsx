@@ -4,10 +4,46 @@ import remarkGfm from 'remark-gfm'
 import { useKuromoji } from '../hooks/useKuromoji'
 import { useDict } from '../hooks/useDict'
 import { useExplanation } from '../hooks/useExplanation'
+import { useLookupTrial } from '../hooks/useLookupTrial'
 import { explainInJapanese } from '../utils/openai'
+import { isExcluded, setExcluded } from '../utils/trial.js'
 import PenButton from './PenButton'
 
-function Entry({ entry, term }) {
+function KnownWord({ wordKey }) {
+  const [known, setKnown] = useState(null)
+  const [saving, setSaving] = useState(false)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let cancelled = false
+    isExcluded(wordKey).then(value => {
+      if (!cancelled) setKnown(value)
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [wordKey])
+
+  async function toggle() {
+    setSaving(true)
+    setFailed(false)
+    try {
+      await setExcluded(wordKey, !known)
+      setKnown(!known)
+    } catch {
+      setFailed(true)
+    } finally {
+      setSaving(false)
+    }
+  }
+  if (known == null) return null
+  return (
+    <PenButton onPress={toggle} disabled={saving} aria-pressed={known}
+      title={known ? 'Undo exclusion from reading suggestions' : 'Exclude from reading suggestions'}
+      className="shrink-0 px-1 text-xs text-[var(--paper-dim)] aria-pressed:text-[#e49979]">
+      {failed ? 'Retry' : known ? '✓ 知ってる' : '知ってる'}
+    </PenButton>
+  )
+}
+
+function Entry({ entry, term, onExpand }) {
   const [expanded, setExpanded] = useState(false)
   const senses = entry.senses
   const meanings = senses?.length ? senses.map(s => s.glosses.join('; ')) : entry.meanings ?? []
@@ -32,7 +68,10 @@ function Entry({ entry, term }) {
         ))}
       </ol>
       {meanings.length > 3 && (
-        <button className="text-xs text-[var(--paper-dim)] py-1.5" onClick={() => setExpanded(!expanded)}>
+        <button className="text-xs text-[var(--paper-dim)] py-1.5" onClick={() => {
+          if (!expanded) onExpand()
+          setExpanded(!expanded)
+        }}>
           {expanded ? 'Show less' : `Show ${meanings.length - 3} more meanings`}
         </button>
       )}
@@ -40,7 +79,7 @@ function Entry({ entry, term }) {
   )
 }
 
-function Definitions({ match }) {
+function Definitions({ match, onExpand }) {
   const [showAll, setShowAll] = useState(false)
   const entries = match.groups.flatMap(({ term, entries }) => entries.map(entry => ({ term, entry })))
   return (
@@ -54,10 +93,13 @@ function Definitions({ match }) {
         </p>
       )}
       {entries.slice(0, showAll ? undefined : 4).map(({ entry, term }, i) => (
-        <Entry key={entry.id ?? `${term}-${i}`} entry={entry} term={term} />
+        <Entry key={entry.id ?? `${term}-${i}`} entry={entry} term={term} onExpand={onExpand} />
       ))}
       {entries.length > 4 && (
-        <button className="w-full py-2 text-sm text-[var(--paper-dim)]" onClick={() => setShowAll(!showAll)}>
+        <button className="w-full py-2 text-sm text-[var(--paper-dim)]" onClick={() => {
+          if (!showAll) onExpand()
+          setShowAll(!showAll)
+        }}>
           {showAll ? 'Fewer entries' : `Show ${entries.length - 4} more entries`}
         </button>
       )}
@@ -65,7 +107,7 @@ function Definitions({ match }) {
   )
 }
 
-function Explain({ tap, storyContext }) {
+function Explain({ tap, storyContext, onExplain }) {
   const [prompt, setPrompt] = useState('')
   const [showPrompt, setShowPrompt] = useState(false)
   const [online, setOnline] = useState(navigator.onLine)
@@ -73,6 +115,10 @@ function Explain({ tap, storyContext }) {
     explainInJapanese(tap.paraText, tap.pageText ?? null, append, question, storyContext, signal),
   [tap, storyContext])
   const { explain, explaining, explanation, error } = useExplanation(send)
+  function requestExplanation() {
+    onExplain()
+    explain(showPrompt ? prompt : '')
+  }
   useEffect(() => {
     const update = () => setOnline(navigator.onLine)
     window.addEventListener('offline', update)
@@ -96,14 +142,14 @@ function Explain({ tap, storyContext }) {
           value={prompt}
           onChange={e => setPrompt(e.target.value)}
           onKeyDown={e => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing && !explaining) explain(prompt)
+            if (e.key === 'Enter' && !e.nativeEvent.isComposing && !explaining) requestExplanation()
           }}
           className="w-full rounded-sm px-3 py-2 mb-4 bg-[var(--ink)]"
         />
       )}
       <div className="flex gap-2">
         <PenButton
-          onPress={() => explain(showPrompt ? prompt : '')}
+          onPress={requestExplanation}
           disabled={explaining}
           className="text-sm disabled:opacity-50 px-3 py-2 rounded-sm flex-1 font-display border text-[#e49979]"
         >
@@ -135,8 +181,10 @@ export default function DictPopup({ tap, storyContext, onClose }) {
   const [edit, setEdit] = useState(null)
   const overlayRef = useRef(null)
   const bodyRef = useRef(null)
+  const scrollIntent = useRef(false)
   const results = useMemo(() => lookup(tokenizer, target), [lookup, tokenizer, target])
   const match = results.find(r => r.span === selection) ?? results[0]
+  const trial = useLookupTrial(match, tap, target.manual, edit !== null)
   const at = target.hitOffset ?? target.charOffset
   const annotation = target.ruby?.find(r => r.start <= at && at < r.end)
   const span = match?.span ?? annotation?.base ?? target.text
@@ -148,7 +196,10 @@ export default function DictPopup({ tap, storyContext, onClose }) {
   const before = left.slice(-5).join('')
   const after = Array.from(text.slice(start + span.length)).slice(0, 6).join('')
 
-  useEffect(() => { bodyRef.current?.scrollTo(0, 0) }, [start, span])
+  useEffect(() => {
+    scrollIntent.current = false
+    bodyRef.current?.scrollTo(0, 0)
+  }, [start, span])
 
   function select(next) {
     setTarget(next)
@@ -200,6 +251,7 @@ export default function DictPopup({ tap, storyContext, onClose }) {
                 </button>
                 <button className="p-2 disabled:opacity-30" disabled={right.length < 2}
                   aria-label="Next character" onClick={() => move(start + right[0].length)}>›</button>
+                {trial.key && <KnownWord key={trial.key} wordKey={trial.key} />}
                 <button className="ml-auto p-2 text-xs text-[#e49979]" onClick={() => setEdit(span)}>Edit</button>
                 {target.manual && <button className="p-1 text-xs" onClick={() => select(tap)}>Reset</button>}
               </>
@@ -229,7 +281,13 @@ export default function DictPopup({ tap, storyContext, onClose }) {
             </div>
           )}
         </div>
-        <div ref={bodyRef} className="px-4 pb-4 overflow-y-auto overscroll-contain">
+        <div ref={bodyRef} className="px-4 pb-4 overflow-y-auto overscroll-contain"
+          onWheel={() => { scrollIntent.current = true }}
+          onTouchMove={() => { scrollIntent.current = true }}
+          onPointerMove={e => { if (e.buttons) scrollIntent.current = true }}
+          onScroll={e => {
+            if (scrollIntent.current && e.currentTarget.scrollTop >= 24) trial.mark('scroll')
+          }}>
           {printed?.length > 0 && (
             <p className="pt-2 text-sm text-[var(--paper-dim)]">
               Furigana <span lang="ja" className="text-[var(--paper)]">
@@ -247,11 +305,13 @@ export default function DictPopup({ tap, storyContext, onClose }) {
           ) : !ready ? (
             <p className="mt-3 text-sm">Loading dictionary…</p>
           ) : match ? (
-            <Definitions key={`${start}:${span}`} match={match} />
+            <Definitions key={`${start}:${span}`} match={match} onExpand={() => trial.mark('expanded')} />
           ) : (
             <p className="mt-3 text-sm">No match. Change the starting character or edit the scanned text.</p>
           )}
-          {ready && !target.manual && <Explain tap={tap} storyContext={storyContext} />}
+          {ready && !target.manual && (
+            <Explain tap={tap} storyContext={storyContext} onExplain={() => trial.mark('explain')} />
+          )}
         </div>
       </div>
     </div>

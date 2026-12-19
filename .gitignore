@@ -17,6 +17,11 @@ jmdict-eng-*.json
 # OCR cache
 ocr_pipeline/cache/
 
+# Private trial data
+reading_trial/*.json
+reading_trial/*.sqlite3*
+reading_trial/code.txt
+
 # App build + deps
 app/node_modules/
 app/dist/

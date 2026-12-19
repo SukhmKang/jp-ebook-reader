@@ -1,0 +1,37 @@
+[Unit]
+Description=JP Reader private lookup trial
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=reader-trial
+StateDirectoryMode=0700
+LoadCredential=code.txt:/etc/reader-trial/code.txt
+LoadCredential=profile.json:/etc/reader-trial/profile.json
+LoadCredential=ranks.json:/etc/reader-trial/ranks.json
+Environment=CONFIG_DIR=%d
+ExecStart=/usr/bin/python3 -B /opt/reader-trial/server.py serve
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=128M
+TasksMax=40
+
+[Install]
+WantedBy=multi-user.target
