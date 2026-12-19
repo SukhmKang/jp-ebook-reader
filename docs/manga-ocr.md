@@ -4,7 +4,7 @@ This is a local candidate builder. It does not write to R2, deploy the app, run 
 
 ## Prepare one volume on demand
 
-On a configured machine, run from the repository root. Set `BOOK` to the PDF filename without its extension. For a hosted book, use the exact bytes of the original R2 export in `ocr_pipeline/cache/manga/originals/BOOK.json`. Check the PDF edition and page count. Never reprocess a book with `manga: true` blocks as the Google source. For a new manga, run `venv/bin/python ocr_pipeline/ocr_pipeline.py pdfs/BOOK.pdf --local-only` first and use `ocr_pipeline/cache/ocr/BOOK.json` as the source. This may call Google Vision. Keep PDFs, original exports, models and credentials out of Git.
+On a configured machine, run from the repository root. Set `BOOK` to the PDF filename without its extension. For a hosted book, use the exact bytes of the original R2 export in `ocr_pipeline/cache/manga/originals/BOOK.json`. Check the PDF edition and page count. Never reprocess a book with `manga: true` blocks as the Google source. For a new manga, run `venv/bin/python ocr_pipeline/ocr_pipeline.py pdfs/BOOK.pdf --manga-source` first and set `SOURCE=ocr_pipeline/cache/manga/source/BOOK.json` to the resulting file. This may call Google Vision and skips the novel audit, Jev and publication. Keep PDFs, original exports, models and credentials out of Git.
 
 The following uses the paid visual checks. Set `OPENROUTER_API_KEY` in your shell first. The ceiling includes **all** previous spending and reservations in this machine's shared ledger. Check the current total first and set `LIMIT` to an authorized cumulative dollar amount above it.
 
@@ -15,7 +15,7 @@ if [ -f "$M/paid/spend.sqlite" ]; then
   sqlite3 -readonly "$M/paid/spend.sqlite" 'SELECT COALESCE(SUM(nano),0)/1e9 FROM calls;'
 fi
 "$M/tools/bin/python" ocr_pipeline/manga_pipeline.py \
-  --pdf "pdfs/$BOOK.pdf" --source "$M/originals/$BOOK.json" \
+  --pdf "pdfs/$BOOK.pdf" --source "${SOURCE:-$M/originals/$BOOK.json}" \
   --output "$M/runs/$BOOK" --recognizer-python venv-reranker/bin/python \
   --vision --budget "${LIMIT:?Set the cumulative USD ceiling first}"
 ```

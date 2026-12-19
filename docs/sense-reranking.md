@@ -4,6 +4,8 @@ The reader can highlight a JMdict meaning offline. During book preparation, the 
 
 ## Prepare a book
 
+For new novels and OCR repairs, use the [audited novel command](ocr-pipeline.md) with `--rerank-senses --budget-usd M`. The standalone commands below deliberately preserve the exact supplied OCR. Use them for sense-only updates and reviewed manga exports. They cannot check printed ink or pick up unsubmitted OCR edits.
+
 Run from the repository root. Install the usual dependencies from `ocr_pipeline/requirements.txt` and the Node dependencies in `app/`. The builder needs the same JMdict v4 file and Kuromoji assets as the reader. If the dictionary is missing, rebuild it from the matching JMdict source with `(cd app && node scripts/build_dict.js ../jmdict-eng-3.6.2.json)`.
 
 The default command reads the local file and estimates cost without a network connection or a key. To estimate directly from the current R2 object, use the second command. It needs the usual R2 credentials and only reads from R2.

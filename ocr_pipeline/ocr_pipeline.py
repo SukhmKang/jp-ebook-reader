@@ -22,6 +22,10 @@ from book_store import (JEV_LOOKUP_VERSION, count_decisions, head_etag, is_book_
                         publish_book, validate_book, validate_page)
 from ocr_glyphs import correct_glyphs, glyph_font
 from ocr_layout import repair_layout
+from novel_audit import audit_page, finish
+from novel_scan import paragraphs, check_tesseract
+from novel_reader import verify_reader
+from novel_review import review_html
 from vision import PageError, VisionConfigurationError, ocr_page
 
 load_dotenv()
@@ -117,7 +121,24 @@ def _checkpoint(path, index):
     return None
 
 
-def _page_job(pdf_path, dpi, directory, index, source, force, stop, font, allow_vision, identity):
+def _recover_symbols(page, raw):
+    """A cached reader export lacks Vision evidence. Reuse only exact matches."""
+    if not raw or (page["width"], page["height"]) != (raw["width"], raw["height"]):
+        return
+
+    def key(w):
+        return w["text"], tuple(w["bounding_box"][k] for k in ("x", "y", "w", "h"))
+
+    evidence = {key(w): w["_symbols"] for p in paragraphs(raw) for w in p["words"] if w.get("_symbols")}
+    for para in paragraphs(page):
+        for word in para["words"]:
+            item = evidence.get(key(word))
+            if item:
+                word["_symbols"] = item
+
+
+def _page_job(pdf_path, dpi, directory, index, source, force, stop, font, allow_vision, identity,
+              second_cache):
     if stop.is_set():
         return None
     stem = directory / f"page_{index:04d}"
@@ -149,21 +170,28 @@ def _page_job(pdf_path, dpi, directory, index, source, force, stop, font, allow_
         atomic_write(checkpoint, encode(page))
 
     validate_page(page, index)
+    if second_cache and source is not None:
+        _recover_symbols(page, _checkpoint(checkpoint, index))
     layout = repair_layout(page)
-    # Older exports lack symbol evidence. Only the automatic character pair
-    # needs a new image in that case, avoiding a full-book rendering pass.
-    if font and ("靴" in page["full_text"] or "鞄" in page["full_text"]):
-        if source is not None or not image.is_file():
-            render_page(pdf_path, dpi, index, image, identity)
+    # The checkpoint directory is bound to the PDF digest and render DPI.
+    check_image = second_cache is not None or bool(font and ("靴" in page["full_text"] or "鞄" in page["full_text"]))
+    if not image.is_file() and (check_image or (source is None and font)):
+        render_page(pdf_path, dpi, index, image, identity)
+    # correct_glyphs consumes the private Vision evidence. Retain coordinates
+    # by word identity across layout moves, never in the book export.
+    symbols = {(id(w), k): sym for p in paragraphs(page) for w in p["words"]
+               for k, sym in enumerate(w.get("_symbols", []))}
+    glyphs = correct_glyphs(page, image, font_path=font)
+    stats = {"page": index + 1, "recovered": source is None, **layout,
+             "glyphs": glyphs, "blank": not page["full_text"].strip()}
+    if check_image:
         with Image.open(image) as img:
             if img.size != (page["width"], page["height"]):
                 raise PageError("PDF dimensions differ from the OCR export")
-    if source is None and not image.is_file() and font:
-        render_page(pdf_path, dpi, index, image, identity)
-    glyphs = correct_glyphs(page, image, font_path=font)
+            if second_cache:
+                stats["novel"] = audit_page(page, img.convert("L"), second_cache, symbols, font)
     validate_page(page, index)
-    return page, {"page": index + 1, "recovered": source is None,
-                  **layout, "glyphs": glyphs, "blank": not page["full_text"].strip()}
+    return page, stats
 
 
 def _check_source(book, name, count, sha):
@@ -174,8 +202,15 @@ def _check_source(book, name, count, sha):
         raise ValueError("OCR belongs to a different PDF. Use the matching edition.")
 
 
+def _reject_manga(source):
+    if source and any(b.get("manga") for p in source.get("pages", []) if p
+                      for b in p.get("blocks", [])):
+        raise ValueError("Use manga_pipeline.py for manga, or rerank_ocr.py for sense-only updates")
+
+
 def process_book(pdf_path, dpi, output_dir, *, source=None, workers=4, force=False,
-                 allow_vision=True, previous_revision=0, font_path=None):
+                 allow_vision=True, previous_revision=0, font_path=None,
+                 novel=True, vision_meter=None):
     """Return complete checked OCR or fail with a resumable, local page report."""
     pdf_path, output_dir = Path(pdf_path), Path(output_dir)
     key = pdf_path.stem + ".json"
@@ -193,6 +228,12 @@ def process_book(pdf_path, dpi, output_dir, *, source=None, workers=4, force=Fal
             raise ValueError("Invalid OCR DPI")
         previous_revision = source.get("ocr_revision", 0)
     pages = list(source["pages"]) if source else [None] * count
+    if vision_meter and (not novel or not allow_vision):
+        raise ValueError("Paid visual comparisons require the online novel workflow")
+    if novel:
+        _reject_manga(source)
+        check_tesseract()
+    second_cache = output_dir / "second" if novel else None
     directory = output_dir / "checkpoints" / pdf_path.stem / f"{digest}-{dpi}"
     if force:
         directory = directory / "forced"
@@ -208,7 +249,8 @@ def process_book(pdf_path, dpi, output_dir, *, source=None, workers=4, force=Fal
         print("[warning] No Japanese print font. Visual glyph correction disabled.", file=sys.stderr)
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {pool.submit(_page_job, pdf_path, dpi, directory, index, page, force,
-                               stop, font, allow_vision, identity): index for index, page in enumerate(pages)}
+                               stop, font, allow_vision, identity, second_cache): index
+                   for index, page in enumerate(pages)}
         try:
             for future in tqdm(as_completed(futures), total=count, desc=pdf_path.stem):
                 i = futures[future]
@@ -235,13 +277,39 @@ def process_book(pdf_path, dpi, output_dir, *, source=None, workers=4, force=Fal
     if len(report["pages"]) != count or _pdf_identity(pdf_path) != identity:
         raise PageError("Incomplete scan or PDF changed during processing")
     rows = report["pages"]
+    fixes = 0
+    if novel:
+        try:
+            summary = finish(pages, rows, directory, vision_meter)
+            report["novel"] = summary
+            fixes = summary.get("fixed", 0)
+            for i, (page, row) in enumerate(zip(pages, rows)):
+                # The reader's decision key includes surrounding text and ruby.
+                # Never carry an old decision into a rewritten page.
+                if (any(e["action"] == "fixed" for e in row["novel"]["events"])
+                        or row["removed"] or row["reordered"] or any(g["changed"] for g in row["glyphs"])):
+                    for para in paragraphs(page):
+                        for word in para["words"]:
+                            word.pop("sense_ranking", None)
+                            word.pop("sense_rankings", None)
+                validate_page(page, i)
+            preview = report_file.with_suffix(".html")
+            atomic_write(preview, review_html(rows, directory))
+            print(f"[novel] {fixes} repairs, {summary.get('review', 0)} for review. Preview: {preview}")
+        finally:
+            if vision_meter:
+                report["visual_spend_usd"] = vision_meter.spend()
+                print("[vision] USD this run", report["visual_spend_usd"])
+            atomic_write(report_file, encode(report))
+        if _pdf_identity(pdf_path) != identity:
+            raise PageError("PDF changed during novel verification")
     removed = sum(row["removed"] for row in rows)
     reordered = sum(row["reordered"] for row in rows)
     changed = sum(hit["changed"] for row in rows for hit in row["glyphs"])
     review = sum(len(row["glyphs"]) for row in rows) - changed
     print(f"[quality] {removed} duplicate boxes, {reordered} reordered, {changed} glyphs corrected, "
           f"{review} for review. Report: {report_file}")
-    modified = removed or reordered or changed or any(row["recovered"] for row in rows)
+    modified = fixes or removed or reordered or changed or any(row["recovered"] for row in rows)
     result = dict(source or {}, filename=pdf_path.stem, page_count=count, dpi=dpi,
                   pages=pages, source_sha256=digest, ocr_revision=previous_revision + int(bool(modified)))
     meta = result.get("sense_reranker") or {}
@@ -252,12 +320,23 @@ def process_book(pdf_path, dpi, output_dir, *, source=None, workers=4, force=Fal
 
 
 def add_jev_options(parser):
+    parser.add_argument("--vision-budget-usd", type=float, help="Compare uncertain novel text crops via "
+                        "OpenRouter. Separate shared USD ceiling for this invocation.")
     parser.add_argument("--rerank-senses", action="store_true", help="Precompute senses via OpenRouter Jev")
     parser.add_argument("--rerank-batch-size", type=int, default=24, metavar="1-64", choices=range(1, 65))
     parser.add_argument("--budget-usd", type=float, help="Shared Jev budget for this run")
 
 
 def jev_options(parser, args):
+    vision_limit = vars(args).pop("vision_budget_usd")
+    if vision_limit is not None:
+        if getattr(args, "review_json", None) or getattr(args, "manga_source", False):
+            parser.error("Visual comparisons require the online novel workflow")
+        from manga_vision import Meter
+        try:
+            args.vision_meter = Meter(args.output_dir / "vision", vision_limit, per_run=True)
+        except ValueError as err:
+            parser.error(str(err))
     limit = vars(args).pop("budget_usd")
     if args.rerank_senses != (limit is not None):
         parser.error("Use --rerank-senses together with --budget-usd")
@@ -271,7 +350,8 @@ def jev_options(parser, args):
 
 def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, workers: int = 4,
                  rerank_senses: bool = False, rerank_batch_size: int = 24, *,
-                 repair_existing=False, local_only=False, review_json=None, jev_budget=None):
+                 repair_existing=False, local_only=False, review_json=None, jev_budget=None,
+                 manga_source=False, vision_meter=None):
     """Default to skipping published books. Repair against the live version, never a stale export."""
     key = pdf_path.stem + ".json"
     if not pdf_path.is_file() or not is_book_key(key):
@@ -280,9 +360,15 @@ def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, worker
         raise ValueError("Choose only one of --force, --repair-existing or --review-json")
     if review_json and rerank_senses:
         raise ValueError("Offline review does not run the ranking model")
+    if manga_source and (rerank_senses or repair_existing or review_json or vision_meter):
+        raise ValueError("Manga source capture is local only and does not run novel checks or Jev")
+    if review_json and vision_meter:
+        raise ValueError("Offline review does not run paid visual comparisons")
     if rerank_senses and jev_budget is None:
         raise ValueError("A Jev budget is required")
-    local_path = output_dir / ("review" if review_json else "ocr") / key
+    if manga_source:
+        local_only = True
+    local_path = output_dir / ("manga/source" if manga_source else "review" if review_json else "ocr") / key
     source = None
     etag = None
     if review_json:
@@ -297,8 +383,12 @@ def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, worker
                 print(f"[skip] Already published: {key}")
                 return
             source = json.loads(client.get_object(Bucket=bucket, Key=key, IfMatch=etag)["Body"].read())
+            _reject_manga(source)
             if force and source.get("sense_reranker") and not rerank_senses:
                 raise ValueError("A rescan would lose existing predictions. Use --repair-existing instead.")
+            if force:
+                _check_source(source, pdf_path.stem, int(pdfinfo_from_path(str(pdf_path))["Pages"]),
+                              pdf_digest(pdf_path))
         elif repair_existing:
             raise ValueError(f"Cannot repair missing R2 object {key}")
     if source is None and local_path.is_file() and not force:
@@ -308,23 +398,43 @@ def run_pipeline(pdf_path: Path, dpi: int, output_dir: Path, force: bool, worker
         elif not cached.get("source_sha256"):
             raise ValueError("Unverified legacy cache. Use --review-json, --repair-existing or --force.")
     revision = source.get("ocr_revision", 0) if source else 0
+    prior = (source or {}).get("sense_reranker") or {}
     result = process_book(pdf_path, dpi, output_dir, source=None if force else source,
                           workers=workers, force=force, previous_revision=revision,
-                          allow_vision=not review_json)
+                          allow_vision=not review_json, novel=not manga_source, vision_meter=vision_meter)
     if force and source and source.get("sense_reranker") and rerank_senses:
         # The new decision revision must outrank any previous Jev export.
         result["sense_reranker"] = dict(source["sense_reranker"], occurrenceCount=0)
     payload = encode(result)
+    if not manga_source and (rerank_senses or not (local_only or review_json)):
+        report_path = output_dir / "reports" / key
+        report = json.loads(report_path.read_bytes())
+        missing = [row["page"] for row in report["pages"] if any(
+            e["kind"] == "possibly_missing_page" for e in row["novel"]["events"])]
+        if missing:
+            raise PageError(f"Second OCR found text on blank pages {missing}. Inspect {report_path}.")
+        if not rerank_senses and prior.get("lookupVersion") == JEV_LOOKUP_VERSION and (
+                result["sense_reranker"]["occurrenceCount"] < prior["occurrenceCount"]):
+            raise PageError("Repairs invalidate saved decisions. Rerun with --rerank-senses "
+                            "and --budget-usd, or preview with --local-only.")
     if rerank_senses:
         from sense_reranker import enrich_ocr_json
 
         with tempfile.TemporaryDirectory() as temp:
             staged = Path(temp) / key
             staged.write_bytes(payload)
+            report["lookup"] = verify_reader(staged)
+            atomic_write(report_path, encode(report))
+            print(f"[reader] {report['lookup']['boxes']} boxes, {report['lookup']['rubyBoxes']} ruby")
             enrich_ocr_json(staged, budget=jev_budget, batch_size=rerank_batch_size,
                             cache_dir=output_dir / "jev")
             payload = staged.read_bytes()
             validate_book(json.loads(payload), key)
+            report["senses"] = verify_reader(staged, ranked=True)
+            atomic_write(report_path, encode(report))
+            print(f"[reader] {report['senses']['decisions']} saved decisions verified")
+        if pdf_digest(pdf_path) != result["source_sha256"]:
+            raise PageError("PDF changed during sense verification")
     atomic_write(local_path, payload)
     if local_only or review_json:
         print(f"[local] {local_path}")
@@ -348,6 +458,8 @@ def main():
                       help="Check the live book, OCR only missing pages, then publish changes")
     mode.add_argument("--review-json", type=Path, help="Offline check of a supplied export, no API calls or upload")
     parser.add_argument("--local-only", action="store_true", help="Save locally without uploading")
+    parser.add_argument("--manga-source", action="store_true",
+                        help="Save the base Google OCR locally for manga_pipeline.py, skipping prose checks")
     add_jev_options(parser)
     args = parser.parse_args()
     jev_options(parser, args)

@@ -47,7 +47,7 @@ def main():
             print("  [stop] Fix GOOGLE_VISION_API_KEY before retrying.")
             raise SystemExit(1)
         except (Exception, SystemExit) as error:
-            if args.rerank_senses and isinstance(error, RuntimeError):
+            if (args.rerank_senses or getattr(args, "vision_meter", None)) and isinstance(error, RuntimeError):
                 parser.exit(1, f"[stop] {error}\n")
             failures.append(pdf.name)
             print(f"  [error] {pdf.name}: {error}", file=sys.stderr)

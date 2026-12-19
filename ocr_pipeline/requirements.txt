@@ -1,6 +1,6 @@
 pdf2image
 httpx
 boto3
-Pillow
+Pillow>=10.1
 tqdm
 python-dotenv

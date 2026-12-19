@@ -7,10 +7,14 @@ import kuromoji from 'kuromoji'
 import { analyzeParagraph, lookupTap } from '../src/utils/readerLookup.js'
 import { hitTest, pageTargets, readingParagraphs } from '../src/utils/ocrTap.js'
 import { applyOcrCorrections } from '../src/utils/ocrCorrections.js'
+import { parseOcrJson } from '../src/utils/r2.js'
 
-const [path, dictPath = 'public/dict/jmdict.json'] = process.argv.slice(2)
-if (!path) throw new Error('Usage: node scripts/audit_lookup.js OCR_JSON [DICT_JSON]')
+const json = process.argv.includes('--json')
+const [path, dictPath = 'public/dict/jmdict.json'] = process.argv.slice(2).filter(arg => arg !== '--json')
+if (!path) throw new Error('Usage: node scripts/audit_lookup.js OCR_JSON [DICT_JSON] [--json]')
 const ocr = JSON.parse(fs.readFileSync(path, 'utf8'))
+// Pipeline checks exercise the actual offline importer, including ruby offsets.
+if (json) ocr.pages = parseOcrJson(ocr.filename, ocr).pages
 const dict = JSON.parse(fs.readFileSync(dictPath, 'utf8'))
 const tokenizer = await new Promise((resolve, reject) => {
   kuromoji.builder({ dicPath: 'public/kuromoji' }).build((err, t) => err ? reject(err) : resolve(t))
@@ -24,10 +28,13 @@ const stats = {
   knownTokens: 0, firstEntry: 0, anyEntry: 0,
 }
 const misses = new Map()
+const misdirectedPages = []
+let misdirectedJapaneseCenters = 0
 const japanese = /[\p{Script=Han}\p{Script=Katakana}\p{Script=Hiragana}]/u
 const lexical = new Set(['名詞', '動詞', '形容詞', '副詞', '連体詞'])
 for (const [i, page] of pages.entries()) {
   if (page !== ocr.pages[i]) stats.correctedPages++
+  const { misdirectedCenters, misdirectedRubyCenters } = stats
   const targets = pageTargets(page)
   const scale = 300 / page?.height // 300 CSS pixels of vertical reading space
   for (const { word, words, charOffset, annotation } of targets) {
@@ -39,7 +46,14 @@ for (const [i, page] of pages.entries()) {
       continue
     }
     stats.boxes++
-    if (tap?.words !== words || tap?.charOffset !== charOffset) stats.misdirectedCenters++
+    if (tap?.words !== words || tap?.charOffset !== charOffset) {
+      stats.misdirectedCenters++
+      if (japanese.test(word.text)) misdirectedJapaneseCenters++
+    }
+  }
+  if (misdirectedCenters !== stats.misdirectedCenters || misdirectedRubyCenters !== stats.misdirectedRubyCenters) {
+    misdirectedPages.push({ page: i + 1, boxes: stats.misdirectedCenters - misdirectedCenters,
+      ruby: stats.misdirectedRubyCenters - misdirectedRubyCenters })
   }
 
   for (const para of readingParagraphs(page)) {
@@ -86,5 +100,9 @@ for (const [i, page] of pages.entries()) {
     }
   }
 }
-console.log(stats)
-console.log('Most frequent unmatched boxes', [...misses].sort((a, b) => b[1] - a[1]).slice(0, 20))
+const topMisses = [...misses].sort((a, b) => b[1] - a[1]).slice(0, 20)
+if (json) console.log(JSON.stringify({ ...stats, misdirectedPages, misdirectedJapaneseCenters, topMisses }))
+else {
+  console.log(stats)
+  console.log('Most frequent unmatched boxes', topMisses)
+}

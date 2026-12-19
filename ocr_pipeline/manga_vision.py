@@ -42,22 +42,31 @@ async def _request(url, payload, token):
 
 class Meter:
     """Durable reservations shared by workers. An interrupted call stays charged."""
-    def __init__(self, folder, limit):
+    def __init__(self, folder, limit, *, per_run=False):
         self.folder = Path(folder)
         self.folder.mkdir(parents=True, exist_ok=True)
         self.cache_only = False
         self.db = self.folder / "spend.sqlite"
         if not 0 < limit <= 100:
-            raise ValueError("Supply a cumulative validation limit in (0, 100] USD")
+            raise ValueError("Supply a validation limit in (0, 100] USD")
         self.limit = int(limit * 1e9)
         with sqlite3.connect(self.db) as db:
             db.execute("CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY, hash TEXT, model TEXT, nano INTEGER, paid INTEGER)")
+            # The manga workflow retains its cumulative cap. For one bulk
+            # novel invocation count all reservations since it started,
+            # including any concurrent writers to this same ledger.
+            self.start = db.execute("SELECT COALESCE(MAX(id),0) FROM calls").fetchone()[0] if per_run else 0
+
+    def spend(self):
+        with sqlite3.connect(self.db, timeout=30) as db:
+            return {("billed" if paid else "reserved"): total / 1e9 for paid, total in db.execute(
+                "SELECT paid, SUM(nano) FROM calls WHERE id > ? GROUP BY paid", (self.start,))}
 
     def reserve(self, key, model, dollars):
         amount = math.ceil(dollars * 1e9)
         with sqlite3.connect(self.db, timeout=30) as db:
             db.execute("BEGIN IMMEDIATE")
-            total = db.execute("SELECT COALESCE(SUM(nano),0) FROM calls").fetchone()[0]
+            total = db.execute("SELECT COALESCE(SUM(nano),0) FROM calls WHERE id > ?", (self.start,)).fetchone()[0]
             if total + amount > self.limit:
                 raise RuntimeError("Validation budget exhausted")
             return db.execute("INSERT INTO calls(hash,model,nano,paid) VALUES(?,?,?,0)",

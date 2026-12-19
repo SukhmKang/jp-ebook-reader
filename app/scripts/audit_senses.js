@@ -8,12 +8,19 @@ import { parseOcrJson } from '../src/utils/r2.js'
 import { applyOcrCorrections } from '../src/utils/ocrCorrections.js'
 import { analyzeParagraph, lookupTap } from '../src/utils/readerLookup.js'
 import { readingParagraphs } from '../src/utils/ocrTap.js'
+import { LOOKUP_VERSION } from '../src/utils/senseSelection.js'
 
-const [file, dictionaryFile = fileURLToPath(new URL('../public/dict/jmdict.json', import.meta.url))] = process.argv.slice(2)
-if (!file) throw new Error('Usage: node scripts/audit_senses.js BOOK.json')
+const json = process.argv.includes('--json')
+const [file, dictionaryFile = fileURLToPath(new URL('../public/dict/jmdict.json', import.meta.url))] =
+  process.argv.slice(2).filter(arg => arg !== '--json')
+if (!file) throw new Error('Usage: node scripts/audit_senses.js BOOK.json [DICT_JSON] [--json]')
 const dict = JSON.parse(fs.readFileSync(dictionaryFile, 'utf8'))
 const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
 const book = parseOcrJson(raw.filename, raw)
+if (json && (book.senseReranker?.lookupVersion !== LOOKUP_VERSION ||
+    book.senseReranker.dictionarySha256 !== dict.__meta__?.sourceSha256)) {
+  throw new Error('Jev metadata does not match the offline reader and dictionary.')
+}
 const dicPath = fileURLToPath(new URL('../public/kuromoji', import.meta.url))
 const tokenizer = await new Promise((resolve, reject) => {
   kuromoji.builder({ dicPath }).build((err, t) => err ? reject(err) : resolve(t))
@@ -42,5 +49,6 @@ for (const [index, page] of pages.entries()) {
     }
   }
 }
-console.log(totals)
+if (json) console.log(JSON.stringify({ ...totals, expected: book.senseReranker.occurrenceCount }))
+else console.log(totals)
 if (totals.rejected || totals.decisions !== book.senseReranker?.occurrenceCount) process.exitCode = 1

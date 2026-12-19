@@ -11,7 +11,7 @@ from unittest.mock import patch
 from PIL import Image
 
 import ocr_pipeline as pipeline
-from test_book_store import Store, KEY
+from test_book_store import Store, KEY, jev_book
 
 
 def page(path, _key):
@@ -39,6 +39,8 @@ class PipelineTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, {"GOOGLE_VISION_API_KEY": "fake",
                                                   "R2_BUCKET_NAME": "fake", "OCR_JAPANESE_FONT": ""}))
         self.vision = stack.enter_context(patch.object(pipeline, "ocr_page", side_effect=page))
+        stack.enter_context(patch.object(pipeline, "check_tesseract"))
+        stack.enter_context(patch("novel_scan.second_read", return_value=[]))
         self.r2 = stack.enter_context(patch.object(pipeline, "make_r2_client", return_value=self.store))
         stack.enter_context(patch.object(pipeline.sys, "stderr", io.StringIO()))
         stack.enter_context(patch.object(pipeline.sys, "stdout", io.StringIO()))
@@ -149,3 +151,98 @@ class PipelineTests(unittest.TestCase):
         self.scan()
         self.assertEqual(self.vision.call_count, 3)
         self.assertEqual(self.local.read_bytes(), self.store.objects[KEY])
+
+
+    def test_audit_then_reader_then_jev_then_replay_the_same_book(self):
+        calls = []
+
+        def finish(pages, rows, directory, meter):
+            calls.append("visual")
+            p = pages[1]
+            block = p["blocks"][0]
+            para = block["paragraphs"][0]
+            p["full_text"] = block["text"] = para["text"] = para["words"][0]["text"] = "鞄"
+            rows[1]["novel"]["events"].append(dict(action="fixed", kind="disagreement"))
+            return dict(fixed=1)
+
+        def reader(path, *, ranked=False):
+            calls.append("after" if ranked else "before")
+            self.assertEqual(json.loads(path.read_bytes())["pages"][1]["full_text"], "鞄")
+            return dict(boxes=3, rubyBoxes=0, decisions=0)
+
+        def score(path, **kwargs):
+            self.assertEqual(json.loads(path.read_bytes())["pages"][1]["full_text"], "鞄")
+            calls.append("jev")
+
+        with patch.object(pipeline, "finish", side_effect=finish), \
+                patch.object(pipeline, "verify_reader", side_effect=reader), \
+                patch("sense_reranker.enrich_ocr_json", side_effect=score):
+            self.scan(rerank_senses=True, jev_budget=object())
+        self.assertEqual(calls, ["visual", "before", "jev", "after"])
+        self.assertEqual(self.store.writes, [KEY])
+        self.assertEqual(self.local.read_bytes(), self.store.objects[KEY])
+        self.assertNotIn(b'"novel"', self.local.read_bytes())
+        self.assertTrue((self.cache / "reports/book.html").is_file())
+
+    def test_visual_or_reader_failure_stops_paid_work_and_publication(self):
+        with patch("sense_reranker.enrich_ocr_json") as jev, \
+                patch.object(pipeline, "finish", side_effect=RuntimeError("visual budget")):
+            with self.assertRaisesRegex(RuntimeError, "visual budget"):
+                self.scan(rerank_senses=True, jev_budget=object())
+            jev.assert_not_called()
+        for after in (False, True):
+            with patch("sense_reranker.enrich_ocr_json") as jev, \
+                    patch.object(pipeline, "verify_reader", side_effect=(
+                        ([dict(boxes=3, rubyBoxes=0)] if after else []) + [RuntimeError("bad routing")])):
+                with self.assertRaisesRegex(RuntimeError, "bad routing"):
+                    self.scan(rerank_senses=True, jev_budget=object())
+                self.assertEqual(jev.call_count, int(after))
+        self.assertFalse(self.store.writes)
+        self.assertFalse(self.local.exists())
+
+    def test_suspicious_blank_blocks_jev_and_r2_but_has_a_local_preview(self):
+        with patch("sense_reranker.enrich_ocr_json") as jev, patch.object(
+                pipeline, "audit_page", side_effect=lambda *a: dict(
+                    events=[dict(kind="possibly_missing_page", action="review")])):
+            with self.assertRaisesRegex(pipeline.PageError, "blank pages"):
+                self.scan(rerank_senses=True, jev_budget=object())
+            jev.assert_not_called()
+            self.assertFalse(self.store.writes)
+            self.scan(local_only=True)
+            self.assertTrue(self.local.is_file())
+
+    def test_manga_source_is_separate_local_and_never_runs_novel_checks(self):
+        with patch.object(pipeline, "audit_page") as audit, patch.object(pipeline, "finish") as finish:
+            self.scan(manga_source=True)
+            self.assertTrue((self.cache / "manga/source" / KEY).is_file())
+            self.assertFalse(self.local.exists())
+            self.r2.assert_not_called()
+            audit.assert_not_called()
+            finish.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "Manga source"):
+            self.scan(manga_source=True, rerank_senses=True, jev_budget=object())
+        self.store.objects[KEY] = b'{"pages":[{"blocks":[{"manga":true}]}]}'
+        with self.assertRaisesRegex(ValueError, "manga_pipeline"):
+            pipeline.run_pipeline(self.pdf, 72, self.cache, True, rerank_senses=True, jev_budget=object())
+
+    def test_local_review_rejects_paid_vision(self):
+        with self.assertRaisesRegex(ValueError, "Offline review"):
+            self.scan(vision_meter=object(), review_json=self.local)
+        self.r2.assert_not_called()
+        self.vision.assert_not_called()
+
+    def test_scored_repairs_cannot_publish_reduced_star_coverage(self):
+        self.scan(local_only=True)
+        original = json.loads(self.local.read_bytes())
+        reference, word = jev_book()
+        meta = original["sense_reranker"] = reference["sense_reranker"]
+        meta["occurrenceCount"] = 1
+        w = original["pages"][0]["blocks"][0]["paragraphs"][0]["words"][0]
+        w["sense_ranking"] = dict(word["sense_ranking"], target="本")
+        self.store.objects[KEY] = pipeline.encode(original)
+        with patch.object(pipeline, "audit_page", side_effect=lambda *a: dict(
+                events=[dict(kind="column_order", action="fixed")])):
+            with self.assertRaisesRegex(pipeline.PageError, "invalidate saved"):
+                self.scan(repair_existing=True)
+        self.assertFalse(self.store.writes)
+        self.assertEqual(json.loads(self.store.objects[KEY]), original)
