@@ -92,6 +92,34 @@ test('real Kuromoji and JMdict distinguish lexical, auxiliary, suffix and counte
     const tap = { paraText: text, hitOffset: marked.indexOf('|') }
     return lookupSpans(dict, tokenizer, tap, tokens)
   }
+  for (const [marked, span, expected] of [
+    ['絵を描いた|そうです。', 'そうです', '2837492:2'],
+    ['明日は雨だ|そうだ。', 'そうだ', '1006650:2'],
+    ['雨が降る|そうです。', 'そうです', '2837492:2'],
+    ['雨が降り|そうです。', 'そう', '1006610:1'],
+    ['悲し|そうに言う', 'そう', '1006610:1'],
+    ['言いた|そうに見えた。', 'そう', '1006610:1'],
+    ['|そうだ、思い出した。', 'そうだ', '1006650:1'],
+    ['|そうです。', 'そうです', '2837492:1'],
+    ['|そう思う。', 'そう', '2137720:1'],
+  ]) {
+    const paraText = marked.replace('|', '')
+    for (const hitOffset of [marked.indexOf('|'), marked.indexOf('|') + 1]) {
+      const [match] = lookupTap(dict, tokenizer, { paraText, hitOffset })
+      assert.equal(match.span, span, marked)
+      const entry = match.groups[0].entries[0]
+      assert.equal(entry.senses[0].id, expected, marked)
+      assert.equal(entry.contextualSenseId, undefined)
+    }
+  }
+  for (const [marked, expected] of [
+    ['|そうしてくれ。', 'そうする'], ['|そんな気がする。', 'そんな'],
+    ['奇妙|な気がする。', 'だ'], ['夢の|ような気持ち。', 'ような'],
+    ['見|た気がした。', 'た'], ['|元気だ。', '元気'], ['|悲し気な顔', '悲しい'],
+  ]) {
+    const [match] = lookupTap(dict, tokenizer, { paraText: marked.replace('|', ''), hitOffset: marked.indexOf('|') })
+    assert.equal(match.groups[0].term, expected, marked)
+  }
   for (const [marked, expected, alternative] of [
     ['着地を完了|すると禁煙', 'する', 'すると'], ['|すると彼は', 'すると', 'する'],
     ['ここ|にいた', 'に', 'にい'], ['|にいさん', 'にいさん', 'にい'],

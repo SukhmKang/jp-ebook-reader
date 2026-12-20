@@ -89,7 +89,7 @@ function Definitions({ match, onExpand }) {
       )}
       {match.name && (
         <p className="text-sm pt-2 text-[#f0b487]">
-          {match.name.text} {match.name.reading} · likely a name
+          {match.name.text} {match.name.reading} · {match.name.fromBook ? 'reading elsewhere in this book' : 'likely a name'}
         </p>
       )}
       {entries.slice(0, showAll ? undefined : 4).map(({ entry, term }, i) => (

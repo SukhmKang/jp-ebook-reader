@@ -2,6 +2,7 @@
 import { deinflect, entryMatchesConditions, dictionaryTermsForCandidate } from './deinflect.js'
 import { decisionAt, selectSense } from './senseSelection.js'
 import { printedReading } from './furigana.js'
+import { stretchedKana } from './stretchedKana.js'
 
 const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々]/u
 const kana = /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u
@@ -299,9 +300,78 @@ function enclosingExpression(dict, tokenizer, tap, tokens, start) {
   return valid ? parent : null
 }
 
+// Kuromoji labels both kinds of auxiliary そう as nouns. Old books scored
+// the suffix against counters (e.g. 双) and the hearsay form against nouns
+// (e.g. 左右). Use the actual JMdict entries without borrowing those stars.
+function preferSou(dict, matches, tokens) {
+  const first = matches[0]
+  if (first.groups[0].entries[0].contextualSenseId) return matches
+  const i = tokens.findIndex(t => t.start === first.offset && t.surface_form === 'そう')
+  if (i < 0) return matches
+  const token = tokens[i]
+  const next = tokens[i + 1]
+  if (token.pos === '副詞' && next?.basic_form === 'する') {
+    // そうしてほしい: deinflect そうする before treating そう as a
+    // verbal noun and offering a homophone such as 左右する.
+    const group = first.groups.find(g => g.term === 'そうする')
+    if (group && first.groups[0].term === 'そう') {
+      first.groups = [group, ...first.groups.filter(g => g !== group)]
+    }
+    return matches
+  }
+  if (!i || token.pos_detail_2 !== '助動詞語幹') return matches
+  const prev = tokens[i - 1]
+  if (prev.end !== first.offset) return matches
+  const predicate = ['動詞', '形容詞', '助動詞'].includes(prev.pos)
+  // 話したそうです reports speech. 話したそうな顔 shows a desire to speak.
+  const desire = prev.surface_form === 'た' && tokens[i - 2]?.conjugated_form === '連用形' &&
+    ['に', 'な', 'だっ'].includes(next?.surface_form)
+  const report = predicate && prev.conjugated_form === '基本形' &&
+    tokens[i - 2]?.surface_form !== 'そう' && !desire
+  const stem = desire || (predicate && ['連用形', 'ガル接続', '命令ｅ'].includes(prev.conjugated_form)) ||
+    (prev.pos === '名詞' && !['代名詞', '副詞可能'].includes(prev.pos_detail_1) && token.pos_detail_1 === '接尾')
+  const agreement = ['副詞', '接続詞', '助詞'].includes(prev.pos)
+  if (!report && !stem && !agreement) return matches
+
+  const full = report && next?.pos === '助動詞' && ['です', 'だ'].includes(next.surface_form)
+  const span = full ? 'そう' + next.surface_form : 'そう'
+  const term = report && !full ? 'そうだ' : span
+  const pos = report ? 'exp' : agreement ? 'int' : 'aux'
+  const entry = recordsForTerm(dict, term).find(e =>
+    (e.headword === term || agreement) && e.pos?.includes(pos))
+  if (!entry) return matches
+  const senses = entry.senses?.slice().sort((a, b) =>
+    Number(!!b.pos?.includes(pos)) - Number(!!a.pos?.includes(pos)))
+  const preferred = senses ? { ...entry, senses, meanings: senses.map(s => s.glosses.join('; ')) } : entry
+  const other = matches.find(m => m.span === span)
+  const groups = [{ term, span, entries: [preferred] }]
+  for (const g of other?.groups ?? []) {
+    const entries = g.entries.filter(e => e.headword !== entry.headword)
+    if (entries.length) groups.push({ ...g, entries })
+  }
+  return [{ span, offset: first.offset, groups, ranking: null, uncertain: false, name: null },
+    ...matches.filter(m => m.span !== span)]
+}
+
+// The adjective ending -げ can be printed 気. Don't absorb the first
+// character of a separate 気 / 気持ち into an unrelated inflection.
+function separateKi(matches, tokens) {
+  const { offset, span, groups } = matches[0]
+  if (matches.length < 2 || !span.endsWith('気') || groups.some(g => g.term.includes('気'))) return
+  const token = tokens.find(t => t.start === offset)
+  if (!token || ['動詞', '形容詞'].includes(token.pos)) return
+  const prefix = span.slice(0, -1)
+  if (prefix !== token.surface_form &&
+      !(token.pos_detail_2 === '助動詞語幹' && prefix === token.surface_form + 'な')) return
+  const next = tokens.find(t => t.start === offset + prefix.length)
+  if (next?.surface_form.startsWith('気') && /^[キケ]/.test(next.reading)) matches.push(matches.shift())
+}
+
 function lookupRow(dict, tokenizer, tap, tokens = analyzeParagraph(tokenizer, tap.paraText ?? tap.text)) {
   const matches = directLookup(dict, tokenizer, tap, tokens)
   if (!matches.length || tap.manual || tap.exact) return matches
+  separateKi(matches, tokens)
+  if (matches[0].span.startsWith('そう')) return preferSou(dict, matches, tokens)
   const parent = enclosingExpression(dict, tokenizer, tap, tokens, matches[0].offset)
   if (!parent || matches.some(m => m.span === parent.span)) return matches
   // A constituent can have a high score for an irrelevant standalone
@@ -346,7 +416,7 @@ function wrappedAdjective(dict, tokenizer, tap, tokens, part, hit) {
   return null
 }
 
-export function lookupTap(dict, tokenizer, tap, tokens) {
+function lookupColumns(dict, tokenizer, tap, tokens) {
   const hit = tap.hitOffset ?? tap.charOffset ?? 0
   const part = tap.parts?.findLast(p => p.start <= hit)
   if (!part || tap.manual) return lookupRow(dict, tokenizer, tap, tokens)
@@ -363,9 +433,11 @@ export function lookupTap(dict, tokenizer, tap, tokens) {
       const adjective = wrappedAdjective(dict, tokenizer, tap, tokens, part, hit)
       if (adjective) return [adjective, ...joined.filter(m => m.span !== adjective.span)]
       // 今日 + は is normally a topic, even though 今日は is also a greeting.
-      if (joined[0]?.groups[0].entries[0].pos?.includes('int')) {
-        const noun = tokens.find(t => t.start === joined[0].offset && t.pos === '名詞')
-        const match = joined.find(m => m.span === noun?.surface_form)
+      if (joined[0]?.span.endsWith('は') && joined[0].groups[0].entries[0].pos?.includes('int')) {
+        const particle = joined[0].offset + joined[0].span.length - 1
+        const noun = tokens.find(t => t.start === joined[0].offset && t.end === particle && t.pos === '名詞')
+        const match = noun && tokens.some(t => t.start === particle && t.pos === '助詞') &&
+          joined.find(m => m.span === noun.surface_form)
         if (crossesBreak(match, tokens, hit, part)) return [match, ...joined.filter(m => m !== match)]
       }
     }
@@ -377,4 +449,37 @@ export function lookupTap(dict, tokenizer, tap, tokens) {
     hitOffset: hit - part.start, charOffset: tap.charOffset - part.start,
   })
   return original.map(m => ({ ...m, offset: m.offset + part.start }))
+}
+
+function readingOnly(dict, tap, text, hit, tokens, best) {
+  if (!/\p{Script=Han}/u.test(text[hit]) || best?.groups[0]?.entries[0].contextualSenseId) return null
+  // A recurrent name such as 香耶 may be split into separate tokens. Only
+  // supply a book reading when the dictionary lacks even a constituent.
+  for (const [span, reading] of tap.bookReadings ?? []) {
+    if (best && best.span.length >= span.length) continue
+    const offset = text.lastIndexOf(span, hit)
+    if (offset < 0 || hit >= offset + span.length || recordsForTerm(dict, span).length ||
+        Array.from(span).every(c => recordsForTerm(dict, c).length)) continue
+    if (tap.ruby?.some(r => r.start < offset + span.length && r.end > offset)) continue
+    return { span, offset, name: { text: span, reading, fromBook: true } }
+  }
+  if (best) return null
+  const token = tokens.find(t => t.start <= hit && t.end > hit)
+  if (token?.pos_detail_1 !== '固有名詞' || token.pos_detail_2 !== '人名' ||
+      !token.reading || token.reading === '*' || !/^\p{Script=Han}{2,}$/u.test(token.surface_form)) return null
+  const span = token.surface_form
+  const reading = printedReading(tap.ruby, token.start, span) ?? token.reading
+  return { span, offset: token.start, name: { text: span, reading } }
+}
+
+export function lookupTap(dict, tokenizer, tap, tokens) {
+  if (tap.exact || tap.manual) return lookupColumns(dict, tokenizer, tap, tokens)
+  const hit = tap.hitOffset ?? tap.charOffset ?? 0
+  const text = tap.paraText ?? tap.text
+  tokens ??= analyzeParagraph(tokenizer, text)
+  const matches = lookupColumns(dict, tokenizer, tap, tokens)
+  const name = readingOnly(dict, tap, text, hit, tokens, matches[0])
+  if (name) return [{ ...name, groups: [], ranking: null, uncertain: false }, ...matches]
+  const held = stretchedKana(text, hit, term => recordsForTerm(dict, term))
+  return held ? [held, ...matches.filter(m => m.span !== held.span)] : matches
 }

@@ -8,6 +8,7 @@ import { analyzeParagraph, lookupTap } from '../src/utils/readerLookup.js'
 import { hitTest, pageTargets, lookupParagraphs } from '../src/utils/ocrTap.js'
 import { applyOcrCorrections } from '../src/utils/ocrCorrections.js'
 import { parseOcrJson } from '../src/utils/r2.js'
+import { bookReadings } from '../src/utils/bookReadings.js'
 
 const json = process.argv.includes('--json')
 const [path, dictPath = 'public/dict/jmdict.json'] = process.argv.slice(2).filter(arg => arg !== '--json')
@@ -21,10 +22,11 @@ const tokenizer = await new Promise((resolve, reject) => {
 })
 
 const pages = applyOcrCorrections(ocr.filename, ocr.pages)
+const readings = bookReadings(pages)
 const stats = {
   pages: pages.length, correctedPages: 0, boxes: 0, misdirectedCenters: 0,
   rubyBoxes: 0, misdirectedRubyCenters: 0,
-  japaneseBoxes: 0, noMatch: 0, ambiguous: 0, compatible: 0, starred: 0,
+  japaneseBoxes: 0, noMatch: 0, readingOnly: 0, ambiguous: 0, compatible: 0, starred: 0,
   knownTokens: 0, firstEntry: 0, anyEntry: 0,
 }
 const misses = new Map()
@@ -67,7 +69,7 @@ for (const [i, page] of pages.entries()) {
       const { word, charOffset } = origin
       const matches = lookupTap(dict, tokenizer, {
         text: word.text, charOffset, hitOffset: start, words, ruby, paraText: para.text,
-        senseRanking: word.sense_ranking, parts: para.parts,
+        senseRanking: word.sense_ranking, parts: para.parts, bookReadings: readings,
       }, tokens)
       results.set(start, matches)
       return matches
@@ -83,6 +85,7 @@ for (const [i, page] of pages.entries()) {
         continue
       }
       const entries = best.groups.flatMap(g => g.entries)
+      if (!entries.length && best.name) stats.readingOnly++
       if (entries.flatMap(e => e.senses ?? []).length > 1) stats.ambiguous++
       if (best.ranking) stats.compatible++
       if (entries[0]?.contextualSenseId) stats.starred++
@@ -95,7 +98,7 @@ for (const [i, page] of pages.entries()) {
       if (!lexical.has(token.pos) || !ids || !japanese.test(token.surface_form)) continue
       stats.knownTokens++
       const matches = scan(token.start)
-      if (ids.includes(matches[0]?.groups[0].entries[0].id)) stats.firstEntry++
+      if (ids.includes(matches[0]?.groups[0]?.entries[0].id)) stats.firstEntry++
       if (matches.some(m => m.groups.some(g => g.entries.some(e => ids.includes(e.id))))) stats.anyEntry++
     }
   }

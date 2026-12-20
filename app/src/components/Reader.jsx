@@ -15,6 +15,7 @@ import {
 import { missingPage } from '../utils/ocrRepair'
 import { createExplanationSelector } from '../utils/explanationPassage'
 import { imageStoryContext } from '../utils/imageStoryContext'
+import { bookReadings } from '../utils/bookReadings'
 
 function getProgress(bookId) {
   try {
@@ -118,7 +119,7 @@ export default function Reader({ book, onBack }) {
     // Rotating the device can change both ends of the visible spread.
     const index = pageIndex + offset
     setPopup({
-      tap: { ...tap, bookId: book.id, pageNumber: index + 1 },
+      tap: { ...tap, bookId: book.id, pageNumber: index + 1, bookReadings: bookReadings(ocrPages) },
       getExplanation: createExplanationSelector(ocrPages, index, tap),
     })
   }, [book.id, pageIndex, ocrPages])

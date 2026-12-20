@@ -101,6 +101,26 @@ test('unrelated kana readings cannot override a grammatical word at a column bre
   assert.equal(lookupTap(words, tokenizer, target)[0].span, 'ない')
 })
 
+test('a split report keeps the full そうです expression and ranks hearsay before agreement', () => {
+  const input = page('描いたそ', 'うです。青い絵だ。')
+  const entry = {
+    headword: 'そうです', pos: ['int', 'exp'],
+    senses: [{ id: 'yes', pos: ['int'], glosses: ['that is so'] },
+      { id: 'report', pos: ['exp'], glosses: ['I hear that'] }],
+  }
+  const words = { そうです: [entry], そう: noun('左右', 'そう') }
+  for (const word of [input.blocks[0].paragraphs[1].words.at(-1), input.blocks[1].paragraphs[0].words[0]]) {
+    const target = tap(input, word.bounding_box)
+    const [match] = lookupTap(words, tokenizer, target)
+    assert.equal(match.span, 'そうです')
+    assert.equal(match.groups[0].entries[0].senses[0].id, 'report')
+    assert.equal(match.groups[0].entries[0].contextualSenseId, undefined)
+    const explanation = createExplanationSelector([input], 0, target)(match.offset, match.span)
+    assert.equal(explanation.focus.text, 'そうです')
+  }
+  assert.equal(entry.senses[0].id, 'yes')
+})
+
 test('use the surrounding grammar for split kana adjectives and noun + particle', () => {
   const words = {
     ほがらか: [{ headword: '朗らか', common: true, pos: ['adj-na'] }],
