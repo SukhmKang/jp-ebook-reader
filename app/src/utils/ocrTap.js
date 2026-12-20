@@ -1,4 +1,4 @@
-import { linkColumns } from './ocrFlow.js'
+import { linkColumns, lookupBreaks } from './ocrFlow.js'
 import { validatedRuby } from './furigana.js'
 
 // OCR boxes can contain several words, or just part of a word. Keep offsets in
@@ -53,21 +53,45 @@ export function readingParagraphs(page) {
   return paragraphs
 }
 
+// Keep both views. The popup and explanation need a continuous text range,
+// but ordinary lookups still use the exact paragraph that Jev saw.
+export function lookupParagraphs(page) {
+  const rows = readingParagraphs(page)
+  const breaks = lookupBreaks(page, rows)
+  if (!breaks.size) return rows
+  const result = []
+  for (const [i, row] of rows.entries()) {
+    if (!breaks.has(i)) {
+      result.push(row)
+      continue
+    }
+    const previous = result.at(-1)
+    const start = previous.text.length
+    result[result.length - 1] = {
+      text: previous.text + row.text,
+      words: [...previous.words, ...row.words.map(w => ({ ...w, charOffset: start + w.charOffset }))],
+      ruby: [...(previous.ruby ?? []), ...(row.ruby ?? []).map(r => ({ ...r, start: start + r.start, end: start + r.end }))],
+      parts: [...(previous.parts ?? [{ ...previous, start: 0 }]), { ...row, start }],
+    }
+  }
+  return result
+}
+
 export function pageTargets(page) {
   if (!page?.width || !page.height) return []
   const targets = []
-  for (const { words, text: paraText, ruby } of readingParagraphs(page)) {
+  for (const { words, text: paraText, ruby, parts } of lookupParagraphs(page)) {
     for (const { word, charOffset } of words) {
       const box = word.bounding_box
       if (!word.text || !(box?.w > 0 && box.h > 0)) continue
-      targets.push({ word, charOffset, words, paraText, ruby })
+      targets.push({ word, charOffset, words, paraText, ruby, parts })
     }
     // A ruby box is another way to tap the original word. It is never a
     // separate word and has no saved sense or paragraph offset of its own.
     for (const annotation of ruby ?? []) {
       const origin = words.findLast(w => w.charOffset <= annotation.start)
       if (!origin || annotation.start >= origin.charOffset + origin.word.text.length) continue
-      targets.push({ ...origin, words, paraText, ruby, annotation })
+      targets.push({ ...origin, words, paraText, ruby, parts, annotation })
     }
   }
   return targets
@@ -110,6 +134,7 @@ export function hitTest(targets, x, y, scaleX, scaleY) {
     charOffset,
     hitOffset: annotation?.start ?? charOffset + chars.slice(0, index).join('').length,
     senseRanking: word.sense_ranking,
+    parts: best.parts,
     words,
     ruby,
   }

@@ -5,11 +5,12 @@ import { printedReading } from './furigana.js'
 
 const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々]/u
 const kana = /^[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u
+const maxPrefix = 32
 
 function japanesePrefixes(text) {
   const chars = []
   for (const char of text) {
-    if (chars.length === 32 || /[\s。、！？!?「」『』（）()［］[\]【】,;:…]/u.test(char)) break
+    if (chars.length === maxPrefix || /[\s。、！？!?「」『』（）()［］[\]【】,;:…]/u.test(char)) break
     chars.push(char)
   }
   const prefixes = []
@@ -298,7 +299,7 @@ function enclosingExpression(dict, tokenizer, tap, tokens, start) {
   return valid ? parent : null
 }
 
-export function lookupTap(dict, tokenizer, tap, tokens = analyzeParagraph(tokenizer, tap.paraText ?? tap.text)) {
+function lookupRow(dict, tokenizer, tap, tokens = analyzeParagraph(tokenizer, tap.paraText ?? tap.text)) {
   const matches = directLookup(dict, tokenizer, tap, tokens)
   if (!matches.length || tap.manual || tap.exact) return matches
   const parent = enclosingExpression(dict, tokenizer, tap, tokens, matches[0].offset)
@@ -306,4 +307,74 @@ export function lookupTap(dict, tokenizer, tap, tokens = analyzeParagraph(tokeni
   // A constituent can have a high score for an irrelevant standalone
   // meaning. Keep its definitions selectable without endorsing that guess.
   return [parent, ...directLookup(dict, tokenizer, { ...tap, manual: true }, tokens)]
+}
+
+function crossesBreak(match, tokens, hit, part) {
+  if (!match) return false
+  const { offset, span, groups } = match
+  const end = offset + span.length
+  if (offset > hit || end <= hit || (offset >= part.start && end <= part.start + part.text.length)) return false
+  if (!tokens.length) return true
+
+  // Avoid turning ない + し into a reading of 乃至 or stopping halfway
+  // through the next token. Allow real compounds and verb inflections.
+  const token = tokens.find(t => t.start === offset)
+  if (token?.end === end) return true
+  if (!tokens.some(t => t.end === end)) return false
+  const { term, entries } = groups[0]
+  return /\p{Script=Han}/u.test(span) || entries[0].headword === span ||
+    (['名詞', '動詞', '形容詞', '副詞'].includes(token?.pos) && token.basic_form === term)
+}
+
+// A kana adjective can be split into unrelated tokens even after the
+// columns are joined (ほ / がら / か). Require a single common dictionary
+// entry across the break and the expected な + noun immediately after it.
+function wrappedAdjective(dict, tokenizer, tap, tokens, part, hit) {
+  const i = tokens.findIndex(t => t.start > hit && t.surface_form === 'な')
+  if (i < 0 || tokens[i + 1]?.pos !== '名詞') return null
+  const end = tokens[i].start
+  for (const { start } of tokens) {
+    if (start > hit || end - start < 4) break
+    if (end - start > maxPrefix || (start >= part.start && end <= part.start + part.text.length)) continue
+    const term = tap.paraText.slice(start, end)
+    if (!/^[ぁ-ゖー]+$/u.test(term)) continue
+    const records = recordsForTerm(dict, term)
+    if (records.length !== 1 || !records[0].common || !records[0].pos?.includes('adj-na')) continue
+    return directLookup(dict, tokenizer, { ...tap, exact: true, hitOffset: start }, tokens)
+      .find(m => m.span === term)
+  }
+  return null
+}
+
+export function lookupTap(dict, tokenizer, tap, tokens) {
+  const hit = tap.hitOffset ?? tap.charOffset ?? 0
+  const part = tap.parts?.findLast(p => p.start <= hit)
+  if (!part || tap.manual) return lookupRow(dict, tokenizer, tap, tokens)
+
+  // A new wrap may improve a split word. Never let a different tokenizer
+  // context displace previously scored words elsewhere in either paragraph.
+  // UTF-16 offsets can take two units per character.
+  const end = part.start + part.text.length
+  if ((part.start && hit - part.start < maxPrefix * 2) ||
+      (end < tap.paraText.length && end - hit <= maxPrefix * 2)) {
+    tokens ??= analyzeParagraph(tokenizer, tap.paraText)
+    const joined = lookupRow(dict, tokenizer, tap, tokens)
+    if (!tap.exact) {
+      const adjective = wrappedAdjective(dict, tokenizer, tap, tokens, part, hit)
+      if (adjective) return [adjective, ...joined.filter(m => m.span !== adjective.span)]
+      // 今日 + は is normally a topic, even though 今日は is also a greeting.
+      if (joined[0]?.groups[0].entries[0].pos?.includes('int')) {
+        const noun = tokens.find(t => t.start === joined[0].offset && t.pos === '名詞')
+        const match = joined.find(m => m.span === noun?.surface_form)
+        if (crossesBreak(match, tokens, hit, part)) return [match, ...joined.filter(m => m !== match)]
+      }
+    }
+    if (crossesBreak(joined[0], tokens, hit, part)) return joined
+  }
+
+  const original = lookupRow(dict, tokenizer, {
+    ...tap, paraText: part.text, words: part.words, ruby: part.ruby,
+    hitOffset: hit - part.start, charOffset: tap.charOffset - part.start,
+  })
+  return original.map(m => ({ ...m, offset: m.offset + part.start }))
 }

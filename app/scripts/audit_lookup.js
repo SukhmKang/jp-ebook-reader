@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import process from 'node:process'
 import kuromoji from 'kuromoji'
 import { analyzeParagraph, lookupTap } from '../src/utils/readerLookup.js'
-import { hitTest, pageTargets, readingParagraphs } from '../src/utils/ocrTap.js'
+import { hitTest, pageTargets, lookupParagraphs } from '../src/utils/ocrTap.js'
 import { applyOcrCorrections } from '../src/utils/ocrCorrections.js'
 import { parseOcrJson } from '../src/utils/r2.js'
 
@@ -56,7 +56,7 @@ for (const [i, page] of pages.entries()) {
       ruby: stats.misdirectedRubyCenters - misdirectedRubyCenters })
   }
 
-  for (const para of readingParagraphs(page)) {
+  for (const para of lookupParagraphs(page)) {
     const { words, ruby } = para
     const tokens = analyzeParagraph(tokenizer, para.text)
     const results = new Map()
@@ -67,7 +67,7 @@ for (const [i, page] of pages.entries()) {
       const { word, charOffset } = origin
       const matches = lookupTap(dict, tokenizer, {
         text: word.text, charOffset, hitOffset: start, words, ruby, paraText: para.text,
-        senseRanking: word.sense_ranking,
+        senseRanking: word.sense_ranking, parts: para.parts,
       }, tokens)
       results.set(start, matches)
       return matches

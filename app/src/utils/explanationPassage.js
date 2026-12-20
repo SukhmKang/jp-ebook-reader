@@ -1,35 +1,12 @@
-import { readingParagraphs } from './ocrTap.js'
+import { lookupParagraphs } from './ocrTap.js'
+import { center, verticalWidth } from './ocrFlow.js'
 import { explanationContext } from './explanationContext.js'
 
 // Keep the explanation's reading order separate from paragraph offsets used
 // for dictionary lookup, saved Jev decisions and the offline reading trial.
 const layouts = new WeakMap()
-const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u
 const heading = /^(?:第[一二三四五六七八九十百千〇零\d０-９]+[章部節話]|[＊*◆◇●○■□※\s―─]+|はじめに|あとがき|序章|終章)$/
 const date = /^(?:[\d０-９]+年)?[\d０-９]+月[\d０-９]+日(?:[（(][月火水木金土日][)）])?$/
-const center = box => box.x + box.w / 2
-
-function verticalWidth(rows, height) {
-  const widths = []
-  let down = 0
-  let pairs = 0
-  for (const { words } of rows) {
-    let last
-    for (const { word } of words) {
-      const box = word.bounding_box
-      if (!box) continue
-      if (japanese.test(word.text)) widths.push(box.w)
-      if (last) {
-        pairs++
-        if (Math.abs(center(box) - center(last)) < box.w * 0.6 && box.y > last.y) down++
-      }
-      last = box
-    }
-  }
-  if (widths.length < 16 || down < 8 || down < pairs * 0.65) return 0
-  const width = widths.sort((a, b) => a - b)[Math.floor(widths.length / 2)]
-  return width < height / 12 ? width : 0
-}
 
 // Older exports sometimes put a short dialogue column before the prose
 // printed to its right. Only move whole, clearly separated vertical runs.
@@ -53,7 +30,7 @@ function orderColumns(rows, width) {
 function pageRows(page) {
   if (!page?.blocks?.length) return []
   if (layouts.has(page)) return layouts.get(page)
-  const paragraphs = readingParagraphs(page)
+  const paragraphs = lookupParagraphs(page)
   const manga = page.blocks.some(b => b.manga)
   const width = manga ? 0 : verticalWidth(paragraphs, page.height)
   const rows = []
