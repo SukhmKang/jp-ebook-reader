@@ -201,7 +201,7 @@ export default function Reader({ book, onBack }) {
           onWordTap={handleWordTap}
           onImageSelect={(imageData, regions) => {
             setPopup(null)
-            setImageExplanation({ imageData, storyContext: imageStoryContext(ocrPages, pageIndex, regions) })
+            setImageExplanation({ imageData, context: imageStoryContext(ocrPages, pageIndex, regions) })
             setImageSelectMode(false)
           }}
           selectionMode={imageSelectMode}
@@ -290,7 +290,7 @@ export default function Reader({ book, onBack }) {
       {imageExplanation && (
         <ImageExplainPopup
           imageData={imageExplanation.imageData}
-          storyContext={imageExplanation.storyContext}
+          context={imageExplanation.context}
           onClose={() => setImageExplanation(null)}
         />
       )}

@@ -5,14 +5,14 @@ import { useExplanation } from '../hooks/useExplanation'
 import { explainImageInJapanese } from '../utils/openai'
 import PenButton from './PenButton'
 
-export default function ImageExplainPopup({ imageData, storyContext, onClose }) {
+export default function ImageExplainPopup({ imageData, context, onClose }) {
   const [userPrompt, setUserPrompt] = useState('')
   const overlayRef = useRef(null)
 
   const send = useCallback((prompt, append, signal) => {
     if (!navigator.onLine) throw new Error('Image explanations require a connection.')
-    return explainImageInJapanese(imageData, append, prompt, storyContext, signal)
-  }, [imageData, storyContext])
+    return explainImageInJapanese(imageData, append, prompt, context, signal)
+  }, [imageData, context])
   const { explain, explaining, explanation, error } = useExplanation(send, true)
 
   // Keep the sheet attached to the visible screen when iOS page zoom changes

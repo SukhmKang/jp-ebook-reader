@@ -2,7 +2,7 @@
 const CHAT = 'https://openrouter.ai/api/v1/chat/completions'
 const RESPONSES = 'https://api.openai.com/v1/responses'
 
-export function routes(image, env = process.env) {
+export function routes(image, env = process.env, passage = {}) {
   if (env.EXPLAIN_PROVIDER !== 'openrouter') {
     return env.OPENAI_API_KEY ? [{
       url: RESPONSES, key: env.OPENAI_API_KEY, model: env.OPENAI_MODEL || 'gpt-5.6-terra',
@@ -11,11 +11,18 @@ export function routes(image, env = process.env) {
   }
   const key = env.OPENROUTER_API_KEY
   if (!key) return []
+  // In short turns and questions with a reply, Luna sometimes answered
+  // the question instead of explaining it. Keep the same first-token
+  // deadline and reverse the two existing text routes for these cases.
+  const dialogue = !image && !env.READER_TEXT_MODEL && passage.focus && passage.followingContext &&
+    (Array.from(passage.paraText).length <= 24 || /[?？]/u.test(passage.paraText))
+  const luna = 'openai/gpt-6-luna'
+  const terra = 'openai/gpt-6.1-terra'
   const primary = {
-    model: image ? env.READER_IMAGE_MODEL || 'openai/gpt-6.2-sol' : env.READER_TEXT_MODEL || 'openai/gpt-6-luna',
+    model: image ? env.READER_IMAGE_MODEL || 'openai/gpt-6.2-sol' : env.READER_TEXT_MODEL || (dialogue ? terra : luna),
     firstMs: image ? 6500 : 2500,
   }
-  const fallback = { model: 'openai/gpt-6.1-terra', firstMs: image ? 11000 : 5500 }
+  const fallback = { model: dialogue ? luna : terra, firstMs: image ? 11000 : 5500 }
   return [primary, fallback].filter((r, i) => !i || r.model !== primary.model)
     .map(r => ({ url: CHAT, key, ...r }))
 }

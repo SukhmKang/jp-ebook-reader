@@ -1,6 +1,17 @@
-import { buildStoryContext } from './storyContext.js'
+import { explanationContext } from './explanationContext.js'
 
-function beforeSelection(page, region) {
+// Stay in the pipeline's reading order. Touching even one annotation on a
+// manga bubble excludes the whole bubble, including its other columns.
+function units(page) {
+  return (page?.blocks ?? []).flatMap(({ manga, paragraphs = [] }) =>
+    manga ? [paragraphs] : paragraphs.map(paragraph => [paragraph]))
+}
+
+function text(paragraphs) {
+  return paragraphs.map(p => p.text?.trim()).filter(Boolean).join('\n')
+}
+
+function selectedUnits(page, region) {
   if (!page?.width || !page.height) return null
   const left = region.x * page.width
   const top = region.y * page.height
@@ -8,41 +19,62 @@ function beforeSelection(page, region) {
   const bottom = (region.y + region.height) * page.height
   const overlaps = ({ bounding_box: box }) => box &&
     box.x < right && box.x + box.w > left && box.y < bottom && box.y + box.h > top
-
-  // The manga pipeline has already ordered the bubbles. A partial selection
-  // of a bubble (including only its furigana) excludes the entire bubble.
-  const paragraphs = []
-  for (const block of page.blocks ?? []) {
-    const first = paragraphs.length
-    for (const paragraph of block.paragraphs ?? []) {
-      if (paragraph.words?.some(overlaps) || paragraph.ruby?.some(overlaps)) {
-        return block.manga ? paragraphs.slice(0, first) : paragraphs
-      }
-      paragraphs.push(paragraph)
-    }
+  const touched = group => group.some(p => p.words?.some(overlaps) || p.ruby?.some(overlaps))
+  const groups = units(page)
+  const first = groups.findIndex(touched)
+  if (first === -1) return null
+  // A crop can include several nonconsecutive bubbles. Neither the selected
+  // dialogue nor anything between its endpoints belongs in adjacent context.
+  return {
+    before: groups.slice(0, first).map(text),
+    after: groups.slice(groups.findLastIndex(touched) + 1).map(text),
   }
-  return null
 }
 
 // selectedPageRegions returns the right page before the left. A crop may
 // cross the gutter but touch text only on the second page.
 export function imageStoryContext(pages, pageIndex, regions) {
-  if (!Array.isArray(pages) || !regions?.length) return ''
-  // If only artwork or unrecognized text was selected, stop before the
-  // earliest selected page. Its position within the story is unknown.
-  let index = pageIndex + regions[0].offset
-  let paragraphs = []
+  if (!Array.isArray(pages) || !regions?.length) return explanationContext([], [])
+  let start = pageIndex + regions[0].offset
+  let before
+  let after = []
+  let manga = false
   for (const region of regions) {
-    const prefix = beforeSelection(pages[pageIndex + region.offset], region)
-    if (prefix) {
-      index = pageIndex + region.offset
-      paragraphs = prefix
-      break
+    const index = pageIndex + region.offset
+    const selection = selectedUnits(pages[index], region)
+    if (!selection) continue
+    if (!before) {
+      start = index
+      before = selection.before
+      manga = pages[index].blocks.every(block => block.manga)
+    }
+    // Only look ahead when the final cropped page has a known endpoint.
+    if (region === regions.at(-1)) {
+      after = selection.after.filter(Boolean).slice(0, 6)
+      // Only reconstructed manga provides reliable bubble order across
+      // pages. Don't skip blank art, missing OCR or a change of format.
+      if (!manga || !pages[index].blocks.every(block => block.manga)) break
+      for (let i = index + 1; after.length < 6 && i <= index + 2; i++) {
+        if (!pages[i]?.blocks?.every(block => block.manga)) break
+        const next = units(pages[i]).map(text).filter(Boolean)
+        if (!next.length) break
+        after.push(...next.slice(0, 6 - after.length))
+      }
     }
   }
-  // Never pass the selected page's full_text as a fallback for an empty
-  // prefix. It contains the selection and the remainder of the page.
-  const preceding = pages.slice(0, index)
-  preceding.push({ blocks: [{ paragraphs }] })
-  return buildStoryContext(preceding, index)
+
+  const previous = []
+  for (let i = start - 1; i >= 0 && start - i <= 12; i--) {
+    const lines = units(pages[i]).map(text).filter(Boolean)
+    if (!lines.length) break
+    previous.unshift(...lines)
+  }
+  // Artwork or missing OCR cannot anchor the surrounding dialogue. Never
+  // fall back to full_text, which could include the crop and later events.
+  if (!before) return {
+    storyContext: Array.from(previous.join('\n')).slice(-3000).join(''),
+    precedingContext: '',
+    followingContext: '',
+  }
+  return explanationContext(previous.concat(before), after, manga)
 }

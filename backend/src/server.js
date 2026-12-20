@@ -11,6 +11,7 @@ const instructions = `あなたは日本語学習者をサポートする先生�
 ・説明対象とその直前・直後を最優先する。まず隣り合う文や台詞のつながりから意味を判断する
 ・直後は指示語、省略、話者、言いかけた表現などの解釈を確かめるためだけに使う。直後の文を引用・要約したり、その後どうなるかを述べたりせず、先の展開は明かさない
 ・疑問、推測、聞き返し、言いかけはそのままの形で説明する。特に質問とその答えは別の台詞。質問には先の答えを補わず、何を尋ねているかだけを説明する
+・相手の言葉を繰り返す短い質問なら、「続きを聞いている」など会話での役割を説明する。たとえなら、前後から分かる共通点も簡単に説明する
 ・直前の話者と同じ人の台詞とは限らない。話者が不明なら、誰の発言かを決めつけない
 ・遠い背景は近くの文だけでは足りない場合の補助。似た言い回しがあっても別の場面の出来事を今の場面に持ち込まない。文脈にはOCRの誤りもある
 ・やさしい言葉を使う
@@ -302,9 +303,11 @@ export function createServer(devices = openDeviceStore(process.env.READER_DEVICE
       writeJson(res, 429, { error: 'Too many requests' }, origin)
       return
     }
-    const input = buildInput({ paraText, pageContext, userPrompt, imageData, focus, ...boundedContext(body) })
+    const passage = { paraText, pageContext, userPrompt, imageData, focus, ...boundedContext(body) }
+    const input = buildInput(passage)
     try {
-      await streamAnswer(res, origin, focus ? instructions + focusInstructions : instructions, input, routes(!!imageData))
+      await streamAnswer(res, origin, focus ? instructions + focusInstructions : instructions, input,
+        routes(!!imageData, process.env, passage))
     } catch {
       writeJson(res, 502, { error: 'AI service unavailable' }, origin)
     }

@@ -8,6 +8,21 @@ const env = { OPENROUTER_API_KEY: 'fake-key', EXPLAIN_PROVIDER: 'openrouter' }
 const choice = (content, finish_reason = null) =>
   'data: ' + JSON.stringify({ choices: [{ delta: { content }, finish_reason }] }) + '\n\n'
 
+test('short turns and questions with later clues prefer Terra while keeping deadlines and overrides', () => {
+  const passage = { paraText: 'つまり。', focus: { text: 'つまり' }, followingContext: 'なるほど。' }
+  const text = routes(false, env)
+  const alternate = routes(false, env, passage)
+  assert.deepEqual(alternate.map(p => p.model), ['openai/gpt-6.1-terra', 'openai/gpt-6-luna'])
+  assert.deepEqual(alternate.map(p => p.firstMs), text.map(p => p.firstMs))
+  const long = { ...passage, paraText: 'あ'.repeat(25) }
+  assert.deepEqual(routes(false, env, long), text)
+  for (const end of ['?', '？']) assert.deepEqual(routes(false, env, { ...long, paraText: long.paraText + end }), alternate)
+  assert.deepEqual(routes(false, env, { ...passage, followingContext: '' }), text)
+  assert.deepEqual(routes(false, env, { ...passage, focus: null }), text)
+  assert.deepEqual(routes(true, env, passage), routes(true, env))
+  assert.equal(routes(false, { ...env, READER_TEXT_MODEL: 'custom' }, passage)[0].model, 'custom')
+})
+
 function response() {
   const res = new EventEmitter()
   res.messages = []

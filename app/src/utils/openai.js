@@ -62,10 +62,12 @@ async function streamExplanation(body, onChunk, signal) {
 export function explainPassageInJapanese(passage, onChunk, userPrompt = '', signal) {
   // Only send the passage shown in the popup and its bounded context. A tap
   // itself includes OCR boxes and predictions that never leave the reader.
-  const { paraText, focus, storyContext, followingContext } = passage
-  return streamExplanation({ paraText, focus, storyContext, followingContext, userPrompt }, onChunk, signal)
+  const { paraText, focus, storyContext, precedingContext, followingContext } = passage
+  return streamExplanation({ paraText, focus, storyContext, precedingContext, followingContext, userPrompt }, onChunk, signal)
 }
 
-export function explainImageInJapanese(imageData, onChunk, userPrompt = '', storyContext = '', signal) {
-  return streamExplanation({ imageData, userPrompt, storyContext }, onChunk, signal)
+export function explainImageInJapanese(imageData, onChunk, userPrompt = '', context = {}, signal) {
+  const { storyContext, precedingContext, followingContext } = typeof context === 'string'
+    ? { storyContext: context } : context
+  return streamExplanation({ imageData, userPrompt, storyContext, precedingContext, followingContext }, onChunk, signal)
 }

@@ -16,10 +16,12 @@ from playwright.sync_api import expect, sync_playwright
 from offline_smoke import DIST, ReaderAPI, pdf
 
 
+OLDER = "呼び鈴が鳴った。"
 PREVIOUS = "今日も早く起きた。"
 PREFIX = "日本語の勉強を始めたばかりで、毎朝駅までの長い道を歩きながらラジオでいろいろな国の人が話す"
 SENTENCE = PREFIX + "日本語を聞いている。"
 FUTURE = "その夜、手紙が届いた。"
+BUBBLES = ("まだ読んでないの？", "それって？", "例の手紙だよ。")
 
 
 def fixtures():
@@ -38,12 +40,29 @@ def fixtures():
         return {"width": 120, "height": 180, "full_text": text,
                 "blocks": [{"paragraphs": [paragraph]}]}
 
+    def columns(texts, xs, manga=False):
+        blocks = [{"manga": manga, "paragraphs": [{"text": text, "words": [word(text, x)]}]}
+                  for text, x in zip(texts, xs)]
+        return {"width": 120, "height": 180, "full_text": "\n".join(texts), "blocks": blocks}
+
     annotation = {"base": "日本", "text": "にほん", "start": 0, "end": 2, "confidence": 1,
                   "bounding_box": {"x": 71, "y": 10, "w": 9, "h": 100}}
     return dictionary, {"pages": [
-        page(word(PREVIOUS + PREFIX, 50)),
+        columns((OLDER, "玄関に出た。", "誰もいなかった。", PREVIOUS + PREFIX), (90, 65, 40, 15)),
         page(word("日本語", 50), word("を聞いている。" + FUTURE, 20), ruby=[annotation]),
+        columns(BUBBLES, (90, 50, 10), manga=True),
     ]}
+
+
+def check_context(request, before, selected, after):
+    older = request.get("storyContext", "")
+    near = request["precedingContext"]
+    later = request["followingContext"]
+    assert before in near and after in later
+    assert before not in later and after not in near
+    assert before not in older and after not in older
+    assert all(selected not in part for part in (older, near, later))
+    assert not request.get("pageContext")
 
 
 def pencil(button, action="tap"):
@@ -86,7 +105,7 @@ def smoke(browser, origin):
     """)
     page.goto(origin)
     reader.pair(page)
-    page.locator("input[type=file]").set_input_files(pdf("white", "grey"))
+    page.locator("input[type=file]").set_input_files(pdf("white", "grey", "white"))
     page.get_by_text("Dictionary saved for offline use.").wait_for()
     page.locator(".group.cursor-pointer").tap()
     panels = page.locator("[data-page-panel] .cursor-pointer")
@@ -107,8 +126,8 @@ def smoke(browser, origin):
     page.get_by_text("Answer 1", exact=True).wait_for()
     request = page.evaluate("calls[0].body")
     assert request["paraText"] == SENTENCE
-    assert PREVIOUS in request["storyContext"] and PREFIX not in request["storyContext"]
-    assert FUTURE not in request["storyContext"] and not request.get("pageContext")
+    check_context(request, PREVIOUS, PREFIX, FUTURE)
+    assert OLDER in request["storyContext"] and OLDER not in request["precedingContext"]
     start = len(PREFIX)
     assert request["focus"] == {
         "text": "日本語", "start": start, "end": start + 3,
@@ -177,24 +196,32 @@ def smoke(browser, origin):
     assert page.evaluate("calls.length") == 8
     dialog.get_by_role("button", name="Close dictionary").tap()
 
-    # Selecting a region starts one automatic request. A Pencil re-explanation
-    # uses the same tap guard and aborts when the image sheet closes.
+    # A crop of the middle manga bubble should use both surrounding lines
+    # for context, while keeping the selection itself out of the OCR hints.
     page.evaluate("window.hold = false")
+    page.keyboard.press("ArrowLeft")
+    expect(panels).to_have_count(1)
+    page.locator("[data-page-panel] img").evaluate("img => img.decode()")
     page.get_by_title("Explain image region (Shift-drag)").tap()
     rect = panels.last.bounding_box()
     x, y = rect["x"] + rect["width"]/2, rect["y"] + rect["height"]/2
-    page.mouse.move(x, y)
+    page.mouse.move(x - 24, y - 50)
     page.mouse.down()
-    page.mouse.move(x + 100, y + 100)
+    page.mouse.move(x + 24, y + 50)
     page.mouse.up()
     page.get_by_text("Answer 9", exact=True).wait_for()
-    assert page.evaluate("calls.at(-1).body.imageData.startsWith('data:image/')")
-    assert not page.evaluate("calls.at(-1).body.storyContext")
+    image_request = page.evaluate("calls.at(-1).body")
+    assert image_request["imageData"].startswith("data:image/")
+    check_context(image_request, *BUBBLES)
+    # Re-explanation by Pencil keeps the same crop and context.
     page.evaluate("window.hold = true")
     pencil(page.get_by_role("button", name="再説明"))
     page.wait_for_function("calls.length === 10 && !calls.at(-1).signal.aborted")
+    assert page.evaluate("calls.at(-1).body") == image_request
     page.get_by_role("button", name="×", exact=True).tap()
     page.wait_for_function("calls.at(-1).signal.aborted")
+    page.keyboard.press("ArrowRight")
+    expect(panels).to_have_count(2)
 
     # A server-side revocation disables online access without removing the
     # local dictionary entry or requiring another PDF import.

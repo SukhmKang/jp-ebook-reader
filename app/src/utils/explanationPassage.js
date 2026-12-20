@@ -1,4 +1,5 @@
 import { readingParagraphs } from './ocrTap.js'
+import { explanationContext } from './explanationContext.js'
 
 // Keep the explanation's reading order separate from paragraph offsets used
 // for dictionary lookup, saved Jev decisions and the offline reading trial.
@@ -102,8 +103,8 @@ function pageRows(page) {
 
 function connects(a, b, nextPage) {
   if (a.manga || b.manga) return false
-  const left = a.text.trimEnd()
-  const right = b.text.trimStart()
+  const left = a.text.trim()
+  const right = b.text.trim()
   if (heading.test(left) || heading.test(right) || date.test(left) || date.test(right) ||
       /[。！？!?】]$/u.test(left) || (/[」』]$/.test(left) && !/^(?:と|って)/.test(right)) ||
       /^[「『【]/u.test(right)) return false
@@ -122,7 +123,7 @@ function readingWindow(pages, index, tap) {
     row.paragraph === origin.paragraphIndex && row.text === tap.paraText.slice(row.skip))
   // A detached annotation, missing page or stale tap must never select a
   // different occurrence by matching its spelling elsewhere.
-  if (!anchor) return { text: tap.paraText, offset: 0, skip: 0 }
+  if (!anchor) return { units: [tap.paraText], selected: 0, offset: 0, skip: 0 }
 
   let from = index
   let size = 0
@@ -132,30 +133,43 @@ function readingWindow(pages, index, tap) {
     size += previous.reduce((sum, r) => sum + r.text.length, 0)
     from--
   }
-  let text = ''
+
+  // Keep paragraph boundaries independent of sentence punctuation. A bubble
+  // can contain multiple OCR rows, and one paragraph may cross a page break.
+  const units = []
+  let selected = -1
   let offset = 0
   let previous
-  let bubble
-  const result = () => ({ text, offset, skip: anchor.skip, bubble })
-  for (let i = from; i <= index + 2; i++) {
+  outer: for (let i = from; i <= index + 2; i++) {
     const current = i === index ? rows : pageRows(pages[i])
     if (!current.length) break
-    // Stop at the first hard break on the far side of the chosen page.
     for (const row of current) {
-      const selectedBubble = anchor.manga && i === index && row.block === anchor.block
-      if (bubble && !selectedBubble) return result()
-      const joins = previous && connects(previous, row, row === current[0])
-      if (i > index && !joins) return result()
-      if (previous && !joins) text += '\n'
-      if (row === anchor) offset = text.length - row.skip
-      if (selectedBubble && !bubble) bubble = { from: text.length }
-      text += row.text
-      if (bubble) bubble.to = text.length
+      const firstOnPage = row === current[0]
+      const sameBubble = row.manga && !firstOnPage && row.block === previous?.block
+      const joins = previous && connects(previous, row, firstOnPage)
+      if (!row.manga && (heading.test(row.text.trim()) || date.test(row.text.trim()))) {
+        if (selected >= 0) break outer
+        units.length = 0
+        if (row !== anchor) {
+          previous = undefined
+          continue
+        }
+      }
+      if (selected >= 0 && row.manga !== anchor.manga) break outer
+      if (sameBubble) units[units.length - 1] += '\n'
+      else if (!joins) {
+        if (selected >= 0 && units.length - selected > (anchor.manga ? 6 : 3)) break outer
+        units.push('')
+      }
+      if (row === anchor) {
+        selected = units.length - 1
+        offset = units[selected].length - row.skip
+      }
+      units[units.length - 1] += row.text
       previous = row
     }
-    if (i >= index && (bubble || /[。！？!?】]$/u.test(previous.text.trimEnd()))) break
   }
-  return result()
+  return { units, selected, offset, skip: anchor.skip, manga: anchor.manga }
 }
 
 // Treat the final quote and its attribution as one sentence (「誰？」と聞いた。).
@@ -183,12 +197,13 @@ export function createExplanationSelector(pages, index, tap) {
     if (!span?.trim() || !Number.isSafeInteger(start) || start < 0 ||
         !tap.paraText?.startsWith(span, start)) return null
     passage ??= readingWindow(pages, index, tap)
-    const { text, offset, skip, bubble } = passage
+    const { units, selected, offset, skip, manga } = passage
+    const text = units[selected]
     if (start < skip) return null
     const a = offset + start
     const b = a + span.length
     if (a < 0 || text.slice(a, b) !== span) return null
-    const { from, to } = bubble ?? sentence(text, a, b)
+    const { from, to } = manga ? { from: 0, to: text.length } : sentence(text, a, b)
     const paraText = text.slice(from, to)
     if (paraText.length > 8000) return null
     const focus = { start: a - from, end: b - from, text: span }
@@ -199,11 +214,11 @@ export function createExplanationSelector(pages, index, tap) {
       start: r.start + offset - from, end: r.end + offset - from, base: r.base, text: r.text,
     }))
     if (readings.length) focus.readings = readings
-    const storyContext = Array.from(text.slice(0, from).trim()).slice(-3000).join('')
-    // A separate speaker tag can resolve an otherwise anonymous quote.
-    // Do not include the next reply, narration or the rest of the spread.
-    const tag = !bubble && /[」』]$/.test(paraText) &&
-      text.slice(to, to + 48).match(/^\s*((?:と、?)?[\p{Script=Han}ぁ-ゖァ-ヺー々]{1,10}[はが](?:そう)?(?:言った|聞いた|尋ねた|答えた|叫んだ|返した|つぶやいた|呟いた)。)/u)
-    return tag ? { paraText, focus, storyContext, followingContext: tag[1] } : { paraText, focus, storyContext }
+    const context = explanationContext(
+      [...units.slice(0, selected), text.slice(0, from)],
+      [text.slice(to), ...units.slice(selected + 1)],
+      manga,
+    )
+    return { paraText, focus, ...context }
   }
 }

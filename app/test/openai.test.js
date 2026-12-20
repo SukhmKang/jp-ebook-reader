@@ -44,21 +44,25 @@ test('the VPS stream delivers split UTF-8 immediately, before completion', async
   assert.deepEqual(chunks, ['あ', 'い'])
 })
 
-test('text keeps the passage, question, and recent context without repeating the page', async t => {
+test('text and image requests keep background, nearby text and later clues separate', async t => {
   const requests = []
   t.mock.method(globalThis, 'fetch', async (_, { body, headers }) => {
     assert.equal(headers.Authorization, 'Bearer ' + token)
     requests.push(JSON.parse(body))
     return new Response(delta('説明') + complete)
   })
-  const passage = {
-    paraText: '今の話。', focus: { text: '今', start: 0, end: 1 }, storyContext: '前の話。',
+  const context = {
+    storyContext: '前の話。', precedingContext: '直前の話。', followingContext: 'そのあと。',
   }
+  const passage = { paraText: '今の話。', focus: { text: '今', start: 0, end: 1 }, ...context }
+  const imageData = 'data:image/jpeg;base64,YWJj'
   await explainPassageInJapanese({ ...passage, pageText: '秘密', words: [] }, () => {}, 'いつ？')
-  await explainImageInJapanese('data:image/jpeg;base64,YWJj', () => {}, 'だれ？', '前の台詞')
+  await explainImageInJapanese(imageData, () => {}, 'どこ？', { ...context, pageText: '秘密', words: [] })
+  await explainImageInJapanese(imageData, () => {}, 'だれ？', '前の台詞')
   assert.deepEqual(requests, [
     { ...passage, userPrompt: 'いつ？' },
-    { imageData: 'data:image/jpeg;base64,YWJj', userPrompt: 'だれ？', storyContext: '前の台詞' },
+    { imageData, userPrompt: 'どこ？', ...context },
+    { imageData, userPrompt: 'だれ？', storyContext: '前の台詞' },
   ])
 })
 
