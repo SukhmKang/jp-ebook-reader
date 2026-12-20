@@ -44,6 +44,8 @@ test('failed, refused and invalid permission responses never read an object', as
   await request(401)
   fetch.mock.mockImplementationOnce(async () => new Response('error', { status: 502 }))
   await request(503)
+  fetch.mock.mockImplementationOnce(async () => Response.redirect('https://other.example/', 307))
+  await request(503)
   fetch.mock.mockImplementationOnce(async () => { throw new Error('unavailable') })
   await request(503)
   for (const key of [null, 'x.pdf', 'a/b.json', 'x\\y.json', '.hidden.json', 'backups/a.json',
@@ -70,7 +72,7 @@ test('only the opaque ticket goes to the API, and only the approved key goes to 
     const [url, options] = call.arguments
     assert.equal(url, 'https://api.sknitterinstance.com/reader/api/redeem')
     assert.equal(options.method, 'POST')
-    assert.equal(options.redirect, 'error')
+    assert.equal(options.redirect, 'manual')
     assert.deepEqual(Object.fromEntries(new Headers(options.headers)), { 'content-type': 'application/json' })
     assert.deepEqual(JSON.parse(options.body), { ticket, check: i === 0 })
   }

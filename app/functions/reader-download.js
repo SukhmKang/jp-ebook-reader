@@ -17,7 +17,9 @@ export async function onRequest({ request, env }) {
   const check = range !== null
   try {
     const permission = await fetch('https://api.sknitterinstance.com/reader/api/redeem', {
-      method: 'POST', redirect: 'error',
+      // Workers on this compatibility date support manual redirects.
+      // Reject every non-2xx below without forwarding a ticket anywhere.
+      method: 'POST', redirect: 'manual',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ticket, check }),
       signal: AbortSignal.timeout(10000),
