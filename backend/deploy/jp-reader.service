@@ -8,6 +8,9 @@ StartLimitBurst=4
 [Service]
 Type=simple
 DynamicUser=yes
+StateDirectory=jp-reader
+StateDirectoryMode=0700
+Environment=READER_DEVICE_DB=/var/lib/jp-reader/devices.sqlite
 WorkingDirectory=/opt/jp-reader/current/backend
 EnvironmentFile=/etc/jp-reader.env
 Environment=PORT=18129 HOST=127.0.0.1 NODE_ENV=production

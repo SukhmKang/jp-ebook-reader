@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { fetchOcrJson, parseOcrJson } from '../src/utils/r2.js'
+import { readerDevice } from '../src/utils/device.js'
+import { readerAsset } from '../src/utils/readerApi.js'
 import {
   canReplaceOcr,
   createDictionaryCache,
@@ -16,6 +18,10 @@ const dictionary = {
 }
 
 const unavailable = async () => { throw new Error('network or storage unavailable') }
+const assets = 'https://api.sknitterinstance.com/reader/api/assets'
+const download = 'https://jp-ebook-reader.pages.dev/reader-download'
+const token = 'a'.repeat(64)
+const ticket = 'b'.repeat(64)
 
 test('a downloaded dictionary opens without any network request or write', async () => {
   const calls = []
@@ -99,24 +105,81 @@ test('new stars can arrive the same day without changing the OCR revision', () =
   assert.equal(shouldRefreshOcr({ ...book, senseReranker }, pages, 1, 5001), false)
 })
 
-test('one-byte GET avoids large downloads until the R2 file changes', async (t) => {
+test('one-byte GET avoids large downloads and only the authorizer receives the device token', async t => {
   const when = Date.UTC(2026, 11, 16)
   const headers = { 'Last-Modified': new Date(when).toUTCString() }
   const calls = []
   const book = { filename: 'a b', ocr_revision: 1, pages: [null] }
+  t.mock.method(readerDevice, 'deviceToken', async () => token)
   t.mock.method(globalThis, 'fetch', async (url, options) => {
-    assert.equal(url, '/test/a%20b.json')
     assert.equal(options.cache, 'no-store')
+    assert.equal(options.credentials, 'omit')
+    assert.equal(options.redirect, 'error')
+    assert.equal(options.referrerPolicy, 'no-referrer')
+    if (url === assets) {
+      calls.push('ticket')
+      assert.equal(options.method, 'POST')
+      assert.equal(options.headers.Authorization, 'Bearer ' + token)
+      assert.deepEqual(JSON.parse(options.body), { kind: 'ocr', filename: book.filename })
+      return Response.json({ url: download, ticket })
+    }
+    assert.equal(url, download)
+    assert.equal(options.method ?? 'GET', 'GET')
+    assert.equal(options.headers['X-Reader-Ticket'], ticket)
+    assert.equal(new Headers(options.headers).has('Authorization'), false)
+    assert.equal(options.body, undefined)
     const range = options.headers?.Range
     calls.push(range ?? 'full')
     return range ? new Response('{', { status: 206, headers }) : Response.json(book, { headers })
   })
-  assert.equal(await fetchOcrJson(book.filename, when, '/test'), null)
-  assert.deepEqual(calls, ['bytes=0-0'])
-  const update = await fetchOcrJson(book.filename, when - 1000, '/test')
+  assert.equal(await fetchOcrJson(book.filename, when), null)
+  assert.deepEqual(calls, ['ticket', 'bytes=0-0'])
+  const update = await fetchOcrJson(book.filename, when - 1000)
   assert.equal(update.ocrModifiedAt, when)
   assert.equal(update.ocrRevision, 1)
-  assert.deepEqual(calls, ['bytes=0-0', 'bytes=0-0', 'full'])
+  assert.deepEqual(calls, ['ticket', 'bytes=0-0', 'ticket', 'bytes=0-0', 'full'])
+})
+
+test('a revoked device cannot fetch OCR or dictionary data through a public fallback', async t => {
+  t.mock.method(readerDevice, 'deviceToken', async () => token)
+  const reject = t.mock.method(readerDevice, 'rejectDevice', async () => {})
+  const request = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, assets)
+    return new Response('', { status: 401 })
+  })
+  const revoked = { name: 'PairingRequiredError' }
+  await assert.rejects(fetchOcrJson('book'), revoked)
+  await assert.rejects(readerAsset({ kind: 'dictionary', version: DICT_VERSION }), revoked)
+  assert.deepEqual(reject.mock.calls.map(x => x.arguments), [[token], [token]])
+  assert.equal(request.mock.callCount(), 2)
+})
+
+test('downloads reject an unexpected ticket or destination without forwarding any credentials', async t => {
+  t.mock.method(readerDevice, 'deviceToken', async () => token)
+  let authorization
+  const request = t.mock.method(globalThis, 'fetch', async url => {
+    assert.equal(url, assets)
+    return Response.json(authorization)
+  })
+  for (authorization of [
+    { url: 'https://other.example/reader-download', ticket },
+    { url: download + '?unexpected', ticket },
+    { url: download, ticket: 'expired' },
+    { url: download },
+  ]) await assert.rejects(fetchOcrJson('book'), /Invalid reader download/)
+  assert.equal(request.mock.callCount(), 4)
+})
+
+test('an expired download ticket does not revoke the permanent device credential', async t => {
+  t.mock.method(readerDevice, 'deviceToken', async () => token)
+  const reject = t.mock.method(readerDevice, 'rejectDevice', async () => {})
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url === assets) return Response.json({ url: download, ticket })
+    assert.equal(url, download)
+    return new Response('', { status: 401 })
+  })
+  await assert.rejects(fetchOcrJson('book'), /Could not download OCR/)
+  assert.equal(reject.mock.callCount(), 0)
 })
 
 test('OCR updates repair missing pages independently of the ranking version', () => {

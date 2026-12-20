@@ -1,7 +1,4 @@
-const API_BASE_URL = (
-  import.meta.env?.VITE_READER_API_URL ||
-  (import.meta.env?.DEV ? 'http://localhost:8787' : 'https://api.sknitterinstance.com/reader')
-).replace(/\/+$/, '')
+import { readerPost } from './readerApi.js'
 
 // The reader API emits one JSON object per SSE data line. The network can
 // split a line anywhere, including in the middle of a Japanese character.
@@ -44,12 +41,7 @@ async function streamExplanation(body, onChunk, signal) {
   signal?.addEventListener('abort', abort, { once: true })
   const timeout = setTimeout(abort, body.imageData ? 40_000 : 25_000)
   try {
-    const response = await fetch(`${API_BASE_URL}/api/explain`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    })
+    const response = await readerPost('explain', body, controller.signal)
     if (response.status === 429) throw new Error('Too many explanations requested. Please try again later.')
     if (!response.ok) throw new Error(`Explanation unavailable (${response.status}). Please try again.`)
     if (!response.body) throw new Error('No explanation returned. Please try again.')

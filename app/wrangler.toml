@@ -1,0 +1,8 @@
+name = "jp-ebook-reader"
+pages_build_output_dir = "./dist"
+compatibility_date = "2026-01-15"
+
+# Preview builds must not have production book access.
+[[env.production.r2_buckets]]
+binding = "BOOKS"
+bucket_name = "our-results"

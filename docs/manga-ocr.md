@@ -38,7 +38,7 @@ node app/scripts/audit_senses.js "$RANKED"
 venv/bin/python ocr_pipeline/publish_manga.py --run "$RUN" --candidate "$CANDIDATE" --ranked "$RANKED"
 ```
 
-The last command only reads R2. It checks for a full run, matching reviewed text and positions, embedded Jev decisions and an unchanged live source. For a first publication add `--new` to require an absent key. Check real taps in a cold offline reader. When authorized to publish, repeat the last command with `--apply`. It backs up the old bytes under `backups/pre-manga/<sha256>/BOOK.json`, conditionally writes the root JSON and verifies the result. Verify the reader's public URL serves the reviewed bytes too. No PDF upload or reader deployment is needed.
+The last command only reads R2. It checks for a full run, matching reviewed text and positions, embedded Jev decisions and an unchanged live source. For a first publication add `--new` to require an absent key. Check real taps in a cold offline reader. When authorized to publish, repeat the last command with `--apply`. It backs up the old bytes under `backups/pre-manga/<sha256>/BOOK.json`, conditionally writes the root JSON and verifies the result through the authenticated R2 client. In a [paired test browser](../backend/deploy/README.md), import the matching PDF and check the reviewed dialogue order and furigana. No PDF upload or reader deployment is needed.
 
 Check prose afterwords separately. Dense vertical text may span two tiers within a single region. Read the entire upper tier before starting the lower one. If a response is truncated or malformed even after splitting a sheet down to a single crop, the pipeline discards that response and flags the region with `invalid-transcript`. Inspect it manually in the review before publishing.
 

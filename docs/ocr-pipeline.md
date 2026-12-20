@@ -4,6 +4,8 @@
 
 Run from the repository root. Install the Python dependencies in `ocr_pipeline/requirements.txt`, Poppler and Tesseract with both Japanese language packs. On macOS use `brew install poppler tesseract tesseract-lang`. Check that `tesseract --list-langs` includes `jpn` and `jpn_vert`. Configure the ignored `ocr_pipeline/.env`. The combined Jev command also needs Node, the app dependencies and the [offline dictionary](sense-reranking.md#prepare-a-book).
 
+For private R2 reads and publication, set `R2_ACCOUNT_ID`, `R2_BUCKET_NAME`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` in that file. The pipeline signs its own requests and verifies the published bytes. Keep these credentials out of the reader. For an end-to-end check, [pair a test browser](../backend/deploy/README.md), add the matching PDF and wait for “Dictionary saved for offline use.” Reopen offline to check taps and saved meanings.
+
 ## Prepare a new novel
 
 Use the combined command so the actual OCR handed to Jev has passed the audit. With permission to send crops and passages, set separate dollar limits for visual checks and Jev. Replace `BOOK` with the PDF stem.
@@ -70,4 +72,4 @@ venv/bin/python -m unittest discover -s ocr_pipeline -p 'test_*.py'
 (cd app && npm test && npm run lint)
 ```
 
-The tests use real local PDF conversion, mock Vision responses and an in-memory R2 store. A separate offline replay of 56 hosted book snapshots covered 14,521 pages. It flagged 101 additional duplicate boxes, 24 misplaced boxes and 14 靴/鞄 errors in six books. All six corrections were published as OCR revision 2. Each public download matched its reviewed export byte for byte.
+The tests use real local PDF conversion, mock Vision responses and an in-memory R2 store. A separate offline replay of 56 hosted book snapshots covered 14,521 pages. It flagged 101 additional duplicate boxes, 24 misplaced boxes and 14 靴/鞄 errors in six books. All six corrections were published as OCR revision 2. Each download matched its reviewed export byte for byte.

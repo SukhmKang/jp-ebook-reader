@@ -4,6 +4,7 @@ import { useDict } from '../hooks/useDict'
 import { deleteBook, getPage } from '../db'
 import { LOOKUP_VERSION } from '../utils/senseSelection'
 import { fetchOcrJson } from '../utils/r2'
+import DevicePanel from './DevicePanel'
 import TrialPanel from './TrialPanel'
 
 // Begin downloading on import so a reader can go offline before the first tap.
@@ -27,6 +28,7 @@ export default function Library({ onOpenBook }) {
   const [error, setError] = useState(null)
   const [covers, setCovers] = useState({})
   const fileInputRef = useRef(null)
+  const codeInputRef = useRef(null)
 
   useEffect(() => {
     let cancelled = false
@@ -107,7 +109,10 @@ export default function Library({ onOpenBook }) {
               color: 'var(--paper)',
             }}
             disabled={importing || loading || !!libraryError}
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() => {
+              if (codeInputRef.current) codeInputRef.current.focus()
+              else fileInputRef.current?.click()
+            }}
           >
             {importing ? '読込中…' : '＋ 本を追加'}
           </button>
@@ -122,6 +127,7 @@ export default function Library({ onOpenBook }) {
       </header>
 
       <main className="mx-auto max-w-6xl px-5 py-6 sm:px-8">
+        <DevicePanel inputRef={codeInputRef} />
         <TrialPanel />
         {importing && (
           <div className="mb-6 max-w-md">

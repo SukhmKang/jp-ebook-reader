@@ -39,8 +39,14 @@ check_reader() {
     [[ $(ss -H -lnt 'sport = :18129' | awk '{print $4}') = 127.0.0.1:18129 ]] || return 1
     headers=$(curl --noproxy '*' -fsS --max-time 2 -D - -o /dev/null -X OPTIONS \
         -H "Origin: $origin" -H 'Access-Control-Request-Method: POST' \
-        -H 'Access-Control-Request-Headers: content-type' "$url/api/explain") || return 1
-    tr -d '\r' <<<"$headers" | grep -Fxiq "Access-Control-Allow-Origin: $origin"
+    -H 'Access-Control-Request-Headers: content-type, authorization' "$url/api/explain") || return 1
+    tr -d '\r' <<<"$headers" | grep -Fxiq "Access-Control-Allow-Origin: $origin" || return 1
+    if [[ -f "$base/current/backend/src/devices.js" ]]; then
+        grep -Eiq '^Access-Control-Allow-Headers: .*Authorization' <<<"$headers" || return 1
+        [[ $(curl --noproxy '*' -sS --max-time 2 -o /dev/null -w '%{http_code}' -X POST \
+            -H "Origin: $origin" "$url/api/explain") = 401 ]] || return 1
+    fi
+    return 0
 }
 
 activate() {

@@ -15,7 +15,7 @@ import time
 
 from playwright.sync_api import expect, sync_playwright
 
-from offline_smoke import DICTIONARY, DIST, ocr_fixture, pdf
+from offline_smoke import DICTIONARY, DIST, ReaderAPI, ocr_fixture, pdf
 
 
 CODE = "314159265358"
@@ -69,22 +69,19 @@ def close_lookup(page):
 
 def smoke(playwright, origin, profile):
     requests, errors = [], []
-    ocr = ocr_fixture()
-    online = True
-    cors = {"Access-Control-Allow-Origin": origin.rstrip("/"),
-            "Access-Control-Allow-Headers": "authorization, content-type",
-            "Access-Control-Allow-Methods": "POST, OPTIONS"}
+    reader = ReaderAPI(origin, DICTIONARY, ocr_fixture())
 
     def route_request(route):
         req = route.request
         # Playwright can fulfill an intercepted request even in offline mode.
         # Only service worker caches and IndexedDB should work in this phase.
-        if not online:
+        if not reader.online:
             return route.abort()
         if req.url.endswith("/api/trial"):
             if req.method == "OPTIONS":
-                return route.fulfill(status=204, headers=cors)
+                return route.fulfill(status=204, headers=reader.cors)
             body = req.post_data_json
+            assert req.headers.get("authorization") != reader.auth
             requests.append((req.headers.get("authorization"), body))
             if body["action"] == "pair":
                 now = int(time.time() * 1000)
@@ -92,14 +89,8 @@ def smoke(playwright, origin, profile):
                             "startedAt": now, "ranks": {}}
             else:
                 response = {"ok": True}
-            return route.fulfill(json=response, headers=cors)
-        if req.url.endswith("/jmdict-v4.json"):
-            return route.fulfill(json=DICTIONARY, headers=cors)
-        if req.url.endswith("/offline_book.json"):
-            return route.fulfill(json=ocr, headers=cors)
-        if req.url.startswith(origin):
-            return route.continue_()
-        return route.abort()
+            return route.fulfill(json=response, headers=reader.cors)
+        return reader.route(route)
 
     def launch(offline):
         ctx = playwright.chromium.launch_persistent_context(
@@ -118,6 +109,7 @@ def smoke(playwright, origin, profile):
         return page
 
     page = launch(False)
+    reader.pair(page)
     page.locator("input[type=file]").set_input_files(pdf("white", "grey"))
     page.get_by_text("Dictionary saved for offline use.").wait_for()
     dialog = lookup(page)
@@ -130,7 +122,7 @@ def smoke(playwright, origin, profile):
     panel.get_by_role("button", name="Pause").wait_for()
     [(auth, pair)] = requests
     assert auth.startswith("Bearer ") and pair == {"action": "pair", "code": CODE}
-    online = False
+    reader.online = False
     page.context.set_offline(True)
     dialog = lookup(page)
     dialog.get_by_role("button", name="知ってる").wait_for()
@@ -149,6 +141,7 @@ def smoke(playwright, origin, profile):
     page.context.close()
 
     page = launch(True)
+    page.get_by_role("button", name="Device paired").wait_for()
     panel = trial_panel(page)
     assert wait_rows(page, 1, 1) == [queued] and len(requests) == 1
     expect(panel.locator("summary")).to_contain_text("1 would add · 1 pending sync")
@@ -160,7 +153,7 @@ def smoke(playwright, origin, profile):
     assert log["candidates"] == log["lookups"] == log["readingDays"] == 1
     assert log["words"][0]["attempts"] == [{**value, "signal": "dwell", "reason": "Would add"}]
     assert "known" not in log and "kanji" not in log and "token" not in log
-    online = True
+    reader.online = True
     page.context.set_offline(False)
     wait_rows(page, 1, 0)
     expect(panel.locator("summary")).to_contain_text("1 would add · Synced")

@@ -1,4 +1,6 @@
 import http from 'node:http'
+import { openDeviceStore } from './devices.js'
+import { bookKey, createGrants } from './assets.js'
 import { routes, streamAnswer } from './stream.js'
 
 const instructions = `あなたは日本語学習者をサポートする先生です。
@@ -58,12 +60,12 @@ function writeJson(res, status, body, origin) {
   res.end(JSON.stringify(body))
 }
 
-async function readJson(req) {
+async function readJson(req, limit) {
   let size = 0
   const chunks = []
   for await (const chunk of req) {
     size += chunk.length
-    if (size > MAX_BODY_BYTES) throw new Error('request_too_large')
+    if (size > limit) throw new Error('request_too_large')
     chunks.push(chunk)
   }
   try {
@@ -73,10 +75,14 @@ async function readJson(req) {
   }
 }
 
-function isRateLimited(req) {
+function peerAddress(req) {
   const peer = req.socket.remoteAddress
   const forwarded = peer === '127.0.0.1' && req.headers['x-forwarded-for']?.split(',').at(-1)?.trim()
-  const ip = forwarded || peer || 'unknown'
+  return forwarded || peer || 'unknown'
+}
+
+function isRateLimited(req) {
+  const ip = peerAddress(req)
   const now = Date.now()
   const windowStart = now - 60 * 60 * 1000
   recentRequests = recentRequests.filter(time => time > windowStart)
@@ -171,8 +177,11 @@ function buildInput(request) {
   }]
 }
 
-export function createServer() {
-  return http.createServer(async (req, res) => {
+const browserRoutes = new Set(['/api/pair', '/api/unpair', '/api/assets', '/api/explain'])
+
+export function createServer(devices = openDeviceStore(process.env.READER_DEVICE_DB)) {
+  const grants = createGrants(devices)
+  async function handle(req, res) {
     const origin = req.headers.origin
 
     if (req.method === 'GET' && req.url === '/health') {
@@ -180,7 +189,7 @@ export function createServer() {
       return
     }
 
-    if (req.method === 'OPTIONS' && req.url === '/api/explain') {
+    if (req.method === 'OPTIONS' && browserRoutes.has(req.url)) {
       if (!isAllowedOrigin(origin)) {
         writeJson(res, 403, { error: 'Origin not allowed' }, origin)
         return
@@ -188,7 +197,7 @@ export function createServer() {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': origin,
         'Access-Control-Allow-Methods': 'POST, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization',
         'Access-Control-Max-Age': '86400',
         Vary: 'Origin',
       })
@@ -196,23 +205,28 @@ export function createServer() {
       return
     }
 
-    if (req.method !== 'POST' || req.url !== '/api/explain') {
+    const redeem = req.url === '/api/redeem'
+    if (req.method !== 'POST' || (!browserRoutes.has(req.url) && !redeem)) {
       writeJson(res, 404, { error: 'Not found' }, origin)
       return
     }
 
-    if (!isAllowedOrigin(origin)) {
+    // Only the Pages Function uses the server-to-server redemption route.
+    // It proves access with the ticket, never a browser's device credential.
+    if (!redeem && !isAllowedOrigin(origin)) {
       writeJson(res, 403, { error: 'Origin not allowed' }, origin)
       return
     }
-    if (!routes(false).length) {
-      writeJson(res, 503, { error: 'AI service is not configured' }, origin)
+    const token = /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization)?.[1]
+    const device = token && devices.deviceId(token)
+    if (!redeem && (!token || (!device && req.url !== '/api/pair'))) {
+      writeJson(res, 401, { error: 'Pair this device' }, origin)
       return
     }
 
     let body
     try {
-      body = await readJson(req)
+      body = await readJson(req, req.url === '/api/explain' ? MAX_BODY_BYTES : 8192)
       if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('invalid_body')
     } catch (error) {
       const status = error.message === 'request_too_large' ? 413 : 400
@@ -220,6 +234,37 @@ export function createServer() {
       return
     }
 
+    if (redeem) {
+      const key = grants.redeem(body.ticket, body.check)
+      writeJson(res, key ? 200 : 401, key ? { key } : { error: 'Invalid ticket' })
+      return
+    }
+    if (req.url === '/api/pair') {
+      const result = devices.pair(body.code, token, peerAddress(req))
+      const status = result === 'ok' ? 200 : result === 'limited' ? 429 : 401
+      writeJson(res, status, { ok: status === 200 }, origin)
+      return
+    }
+    if (!devices.active(device)) {
+      writeJson(res, 401, { error: 'Pair this device' }, origin)
+      return
+    }
+    if (req.url === '/api/unpair') {
+      devices.revokeToken(token)
+      writeJson(res, 200, { ok: true }, origin)
+      return
+    }
+    if (req.url === '/api/assets') {
+      const key = bookKey(body)
+      if (!key) return writeJson(res, 400, { error: 'Invalid book or dictionary' }, origin)
+      const grant = grants.issue(device, key)
+      writeJson(res, grant ? 200 : 429, grant ?? { error: 'Too many downloads' }, origin)
+      return
+    }
+    if (!routes(false).length) {
+      writeJson(res, 503, { error: 'AI service is not configured' }, origin)
+      return
+    }
     const paraText = typeof body.paraText === 'string' ? body.paraText : ''
     const pageContext = typeof body.pageContext === 'string' ? body.pageContext.slice(0, 20000) : ''
     const userPrompt = typeof body.userPrompt === 'string' ? body.userPrompt.slice(0, 2000) : ''
@@ -247,11 +292,19 @@ export function createServer() {
     } catch {
       writeJson(res, 502, { error: 'AI service unavailable' }, origin)
     }
+  }
+  const server = http.createServer((req, res) => {
+    handle(req, res).catch(() => {
+      if (res.headersSent) res.destroy()
+      else writeJson(res, 503, { error: 'Reader unavailable' }, req.headers.origin)
+    })
   })
+  server.once('close', () => devices.close())
+  return server
 }
 
 if (process.env.NODE_ENV !== 'test') {
-  createServer().listen(PORT, process.env.HOST || '0.0.0.0', () => {
+  createServer().listen(PORT, process.env.HOST || '127.0.0.1', () => {
     console.log(`API listening on port ${PORT}`)
   })
 }

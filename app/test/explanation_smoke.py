@@ -13,7 +13,7 @@ from pathlib import Path
 
 from playwright.sync_api import expect, sync_playwright
 
-from offline_smoke import DIST, pdf
+from offline_smoke import DIST, ReaderAPI, pdf
 
 
 PREVIOUS = "今日も早く起きた。"
@@ -62,20 +62,8 @@ def pencil(button, action="tap"):
 
 def smoke(browser, origin):
     context = browser.new_context(has_touch=True, service_workers="block")
-    dictionary, ocr = fixtures()
-
-    def route_request(route):
-        url = route.request.url
-        if url.endswith("/jmdict-v4.json"):
-            route.fulfill(json=dictionary, headers={"Access-Control-Allow-Origin": "*"})
-        elif url.endswith("/offline_book.json"):
-            route.fulfill(json=ocr, headers={"Access-Control-Allow-Origin": "*"})
-        elif url.startswith(origin):
-            route.continue_()
-        else:
-            route.abort()
-
-    context.route("**/*", route_request)
+    reader = ReaderAPI(origin, *fixtures())
+    context.route("**/*", reader.route)
     page = context.new_page()
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -85,7 +73,9 @@ def smoke(browser, origin):
         window.fetch = (url, options) => {
             if (!String(url).endsWith('/api/explain')) return original(url, options)
             const {body, signal} = options
-            calls.push({body: JSON.parse(body), signal})
+            const auth = new Headers(options.headers).get('Authorization')
+            calls.push({body: JSON.parse(body), signal, auth})
+            if (window.revoked) return Promise.resolve(new Response(null, {status: 401}))
             if (window.hold) return new Promise((_, reject) =>
                 signal.addEventListener('abort', () => reject(signal.reason), {once: true}))
             const event = {type: 'response.output_text.delta', delta: 'Answer ' + calls.length}
@@ -95,6 +85,7 @@ def smoke(browser, origin):
         }
     """)
     page.goto(origin)
+    reader.pair(page)
     page.locator("input[type=file]").set_input_files(pdf("white", "grey"))
     page.get_by_text("Dictionary saved for offline use.").wait_for()
     page.locator(".group.cursor-pointer").tap()
@@ -151,7 +142,7 @@ def smoke(browser, origin):
     dialog.get_by_role("button", name="質問を閉じる").click()
     page.evaluate("window.hold = true")
     pencil(explain)
-    assert page.evaluate("calls.length === 5 && !calls.at(-1).signal.aborted")
+    page.wait_for_function("calls.length === 5 && !calls.at(-1).signal.aborted")
     assert page.evaluate("calls.at(-1).body.userPrompt") == ""
     dialog.get_by_role("button", name="Close dictionary").tap()
     page.wait_for_function("calls.at(-1).signal.aborted")
@@ -201,10 +192,26 @@ def smoke(browser, origin):
     assert not page.evaluate("calls.at(-1).body.storyContext")
     page.evaluate("window.hold = true")
     pencil(page.get_by_role("button", name="再説明"))
-    assert page.evaluate("calls.length === 10 && !calls.at(-1).signal.aborted")
+    page.wait_for_function("calls.length === 10 && !calls.at(-1).signal.aborted")
     page.get_by_role("button", name="×", exact=True).tap()
     page.wait_for_function("calls.at(-1).signal.aborted")
 
+    # A server-side revocation disables online access without removing the
+    # local dictionary entry or requiring another PDF import.
+    page.get_by_role("button", name="← 図書室").tap()
+    page.get_by_role("button", name="Device paired").wait_for()
+    page.locator(".group.cursor-pointer").tap()
+    page.evaluate("window.revoked = true")
+    panels.first.tap()
+    explain.tap()
+    expect(dialog).to_contain_text("Pair this device in Library")
+    expect(dialog.get_by_role("listitem")).to_have_count(1)
+    dialog.get_by_role("button", name="Close dictionary").tap()
+    page.get_by_role("button", name="← 図書室").tap()
+    page.get_by_label("Reader code", exact=True).wait_for()
+    page.get_by_text("Dictionary saved for offline use.").wait_for()
+    assert page.evaluate("calls.length") == 11
+    assert page.evaluate("token => calls.every(call => call.auth === token)", reader.auth)
     assert not errors, errors
     context.close()
 

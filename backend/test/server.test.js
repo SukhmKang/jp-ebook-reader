@@ -3,12 +3,20 @@ import { after, before, test } from 'node:test'
 
 process.env.NODE_ENV = 'test'
 const { createServer } = await import('../src/server.js')
+const { openDeviceStore } = await import('../src/devices.js')
+const devices = openDeviceStore(':memory:')
+const token = '1'.repeat(64)
+assert.equal(devices.pair(devices.issue().code, token, 'local'), 'ok')
+const Authorization = 'Bearer ' + token
 
 let server
 let baseUrl
 
 before(async () => {
-  server = createServer()
+  for (const key of ['EXPLAIN_PROVIDER', 'OPENROUTER_API_KEY', 'OPENAI_API_KEY', 'OPENAI_MODEL']) {
+    delete process.env[key]
+  }
+  server = createServer(devices)
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   baseUrl = `http://127.0.0.1:${server.address().port}`
 })
@@ -33,7 +41,7 @@ test('preflight permits the local frontend', async () => {
 test('explain rejects unknown origins', async () => {
   const response = await fetch(`${baseUrl}/api/explain`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: 'https://example.com' },
+    headers: { Authorization, 'Content-Type': 'application/json', Origin: 'https://example.com' },
     body: JSON.stringify({ paraText: 'テスト' }),
   })
   assert.equal(response.status, 403)
@@ -42,7 +50,7 @@ test('explain rejects unknown origins', async () => {
 test('explain fails safely when the API key is absent', async () => {
   const response = await fetch(`${baseUrl}/api/explain`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+    headers: { Authorization, 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
     body: JSON.stringify({ paraText: 'テスト' }),
   })
   assert.equal(response.status, 503)
@@ -67,7 +75,7 @@ test('image explanation sends a validated image to Terra', async () => {
   try {
     const response = await nativeFetch(`${baseUrl}/api/explain`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
+      headers: { Authorization, 'Content-Type': 'application/json', Origin: 'http://localhost:5173' },
       body: JSON.stringify({
         imageData: 'data:image/jpeg;base64,YWJj',
         storyContext: '[Page 4]\nアドルフは駅へ向かった。',

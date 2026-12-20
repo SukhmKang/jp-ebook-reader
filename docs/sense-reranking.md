@@ -38,7 +38,7 @@ A tap on part of a compound may show the full expression first. Shorter readings
 
 ## Migration and publication
 
-Deploy the v3-capable reader before publishing v3 books. Earlier exports remain readable, with v2 predictions ignored by the new reader. The first online open checks older imports even if an old reader recorded a newer timestamp. Until a book has v3 predictions, the reader uses its saved server timestamp to check for updates with a one-byte GET when you open the book, reconnect or return to the reader. Ranked books normally check once a day. The cached PDF, dictionary and saved predictions remain available offline.
+Deploy the v3-capable reader before publishing v3 books. Earlier exports remain readable, with v2 predictions ignored by the new reader. [Pair the device](../backend/deploy/README.md) in Library to download new OCR and dictionary data. The first paired online open checks older imports even if an old reader recorded a newer timestamp. Until a book has v3 predictions, the reader uses its saved server timestamp to check for updates with a one-byte GET when you open the book, reconnect or return to the reader. Ranked books normally check once a day. The cached PDF, dictionary and saved predictions remain available offline and after revocation.
 
 Publish only after reviewing the local output and verifying the source. The following command can call Jev for cache misses and **writes to R2**.
 
@@ -61,9 +61,8 @@ The local 528-page run used 48,771,027 billed input tokens and cost $1.0242 befo
 
 ```sh
 venv/bin/python -m unittest discover -s ocr_pipeline -p 'test_*.py'
-(cd app && npm test && npm run lint && VITE_R2_PUBLIC_URL=/fixtures npm run build)
+(cd app && npm test && npm run lint && npm run build)
 venv/bin/python app/test/offline_smoke.py
-(cd app && npm run build)
 ```
 
 The smoke test uses local fixtures and a separate browser profile. See its module header for browser and build options. The exact-start audit exits with a failure on a missing or misapplied saved decision.

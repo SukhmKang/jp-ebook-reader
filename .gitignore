@@ -21,6 +21,7 @@ ocr_pipeline/cache/
 reading_trial/*.json
 reading_trial/*.sqlite3*
 reading_trial/code.txt
+backend/*.sqlite*
 
 # App build + deps
 app/node_modules/

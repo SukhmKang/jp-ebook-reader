@@ -1,7 +1,6 @@
 import { LOOKUP_VERSION, SENSE_MODEL } from './senseSelection.js'
 import { validatedRuby } from './furigana.js'
-
-const R2_PUBLIC_URL = import.meta.env?.VITE_R2_PUBLIC_URL?.replace(/\/$/, '')
+import { readerAsset } from './readerApi.js'
 
 function importWord(word, page, jev) {
   const box = word?.bounding_box
@@ -70,21 +69,20 @@ export function parseOcrJson(filename, raw) {
   return { pages: stripOcr(raw), senseReranker: raw.sense_reranker ?? null, ocrRevision }
 }
 
-export async function fetchOcrJson(filename, modifiedSince = 0, base = R2_PUBLIC_URL) {
-  if (!base) throw new Error('VITE_R2_PUBLIC_URL is not set')
-  const url = `${base}/${encodeURIComponent(filename)}.json`
-  // R2 allows cross-origin GET but not HEAD. One byte gives us Last-Modified
-  // without fetching a ~90 MB file or requiring a CORS preflight.
+export async function fetchOcrJson(filename, modifiedSince = 0) {
+  const download = await readerAsset({ kind: 'ocr', filename })
+  // The ticket allows a one-byte freshness check before a full download.
   if (modifiedSince) {
-    const meta = await fetch(url, { headers: { Range: 'bytes=0-0' }, cache: 'no-store' })
+    const meta = await download(true)
     // If a proxy ignored Range, stop the response at the headers.
     await meta.body?.cancel()
     const lastModified = Date.parse(meta.headers.get('last-modified'))
     if (!meta.ok || !Number.isFinite(lastModified)) throw new Error('Could not check for OCR updates.')
     if (lastModified <= modifiedSince) return null
   }
-  const res = await fetch(url, { cache: 'no-store' })
-  if (!res.ok) throw new Error(`OCR data not found for "${filename}". Run the pipeline first.`)
+  const res = await download()
+  if (res.status === 404) throw new Error(`OCR data not found for "${filename}". Run the pipeline first.`)
+  if (!res.ok) throw new Error('Could not download OCR. Please try again.')
   const ocrModifiedAt = Date.parse(res.headers.get('last-modified')) || null
   return { ...parseOcrJson(filename, await res.json()), ocrModifiedAt }
 }

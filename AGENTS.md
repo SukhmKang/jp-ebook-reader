@@ -11,3 +11,5 @@ Inspect a few interior pages if the format is unclear. The PDF extension and Jap
 Work from the repository root. Do not run `bulk_ocr_upload.py` across mixed books. It uses the prose pipeline and can publish directly. Check scope and budget before paid calls or R2 writes. `--local-only` suppresses publication, but Google Vision or Jev can still receive data.
 
 Keep PDFs, credentials, local caches and review images out of Git. Preserve offline use. Dictionary lookup, furigana tap targets and saved sense decisions must work after a cold offline restart. Run the relevant reader audits before publishing, verify the R2 readback and retain the prior export for rollback.
+
+Keep R2 private. Verify published bytes with the pipeline's authenticated S3 client. For end-to-end checks, [pair the reader](backend/deploy/README.md) in a separate browser profile. The Pages Function reads R2 with a short-lived ticket issued by the VPS. Never put credentials or pairing codes in Vite settings, URLs, logs or Git. Deploy from a clean checkout to exclude the local dictionary under `app/public/dict/`.

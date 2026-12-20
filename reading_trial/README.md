@@ -40,7 +40,7 @@ Use Python 3.12 on the VPS, a loopback service and an exact Caddy route. Install
 
 ```sh
 venv/bin/python -B -m unittest discover -s reading_trial -p 'test_*.py'
-(cd app && npm test && npm run lint && VITE_R2_PUBLIC_URL=/fixtures npm run build)
+(cd app && npm test && npm run lint && npm run build)
 venv/bin/python -B app/test/offline_smoke.py
 venv/bin/python -B app/test/trial_smoke.py
 (cd app && npm run build)

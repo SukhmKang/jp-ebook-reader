@@ -1,7 +1,7 @@
 # Import inside the api.sknitterinstance.com site, before its default proxy.
 @jpReader {
 	host api.sknitterinstance.com
-	path /reader/health /reader/api/explain
+	path /reader/health /reader/api/explain /reader/api/pair /reader/api/unpair /reader/api/assets /reader/api/redeem
 }
 handle @jpReader {
 	uri strip_prefix /reader

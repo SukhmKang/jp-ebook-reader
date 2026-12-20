@@ -6,7 +6,12 @@ process.env.EXPLAIN_PROVIDER = 'openrouter'
 process.env.OPENROUTER_API_KEY = 'test-only'
 process.env.ALLOWED_ORIGINS = 'http://localhost:5173'
 const { createServer } = await import('../src/server.js')
-const server = createServer()
+const { openDeviceStore } = await import('../src/devices.js')
+const devices = openDeviceStore(':memory:')
+const token = '1'.repeat(64)
+assert.equal(devices.pair(devices.issue().code, token, 'local'), 'ok')
+const Authorization = 'Bearer ' + token
+const server = createServer(devices)
 const localFetch = globalThis.fetch
 
 before(() => new Promise(resolve => server.listen(0, '127.0.0.1', resolve)))
@@ -24,7 +29,7 @@ function capture(t) {
 async function send(body, status = 200) {
   const response = await localFetch(`http://127.0.0.1:${server.address().port}/api/explain`, {
     method: 'POST',
-    headers: { Origin: 'http://localhost:5173', 'Content-Type': 'application/json' },
+    headers: { Authorization, Origin: 'http://localhost:5173', 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
   const text = await response.text()

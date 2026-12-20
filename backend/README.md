@@ -1,10 +1,10 @@
 # JP Ebook Reader API
 
-The production reader sends text and selected image regions to `https://api.sknitterinstance.com/reader/api/explain`. The [VPS service](deploy/README.md) streams Japanese explanations through OpenRouter. The browser receives text deltas and a completion or error event. Book imports, offline dictionary lookups and stored Jev rankings do not depend on this API.
+The [VPS service](deploy/README.md) pairs browsers, authorizes private downloads and streams Japanese explanations through OpenRouter. A paired browser sends selected text or image regions to `https://api.sknitterinstance.com/reader/api/explain`. Initial dictionary downloads, OCR imports and online updates require pairing. Opening saved books, local lookups and stored Jev rankings work without contacting the API.
 
 ## Development
 
-Use Node 20.19 or newer. In `backend/`, copy `.env.example` to `.env`, configure credentials privately, then run `node --env-file=.env src/server.js`. Vite development defaults to `http://localhost:8787`. For a separate test deployment set `VITE_READER_API_URL` to the API base without `/api/explain`. Do not put model credentials in Vite settings.
+Use Node 24 or newer. In `backend/`, copy `.env.example` to `.env`, set `READER_DEVICE_DB` to an absolute path in a private directory and configure credentials privately. Run `node --env-file=.env src/server.js`. Issue a development code with `node --env-file=.env admin/devices.js issue local`. Vite development defaults to `http://localhost:8787`. For a separate test deployment set `VITE_READER_API_URL` to the API base without `/api/explain`. Do not put credentials in Vite settings. Local pairing cannot grant production storage access. Use the mocked downloads in `app/test/offline_smoke.py` for offline testing.
 
 - `EXPLAIN_PROVIDER=openrouter` and `OPENROUTER_API_KEY` enable the production route. Text uses GPT-6 Luna and selected images use GPT-6.2 Sol. Override with `READER_TEXT_MODEL` and `READER_IMAGE_MODEL` for compatible models.
 - If no text arrives within 2.5 seconds for text or 6.5 seconds for an image, the service tries GPT-6.1 Terra. Only retry before displaying any text. Closing a popup cancels its request.
