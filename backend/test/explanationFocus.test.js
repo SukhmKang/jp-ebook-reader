@@ -46,7 +46,8 @@ test('distinct taps in one sentence mark just the chosen occurrence, even after 
       focus: { start, end: start + 2, text: 'あれ' },
       userPrompt: '  誰が拾った？  ',
       pageContext: '別の場面',
-      storyContext: '道に財布があった。',
+      storyContext: '昨日は雨だった。',
+      precedingContext: '道に財布があった。',
       followingContext: '交番へ行った。',
     })
   }
@@ -56,6 +57,8 @@ test('distinct taps in one sentence mark just the chosen occurrence, even after 
   assert.match(system.content, /質問があれば最初に直接答える/)
   assert.match(system.content, /先の展開は明かさない/)
   assert.match(system.content, /本文全体/)
+  assert.match(system.content, /まとまった表現/)
+  assert.match(user.content, /【遠い背景[^】]*】\n昨日は雨だった。\n\n【直前[^】]*】\n道に財布があった。\n\n【直後[^】]*】\n交番へ行った。\n\n【説明対象/)
   assert.ok(user.content.includes('道に財布があった。'))
   assert.ok(user.content.includes('交番へ行った。'))
   assert.ok(user.content.includes('ユーザーからの質問：誰が拾った？'))
@@ -77,18 +80,40 @@ test('preserves multiple printed readings including group ruby overlapping a par
 
 test('retains nearest context in both directions without cutting a supplementary character', async t => {
   const calls = capture(t)
-  const before = '𠮷' + '前'.repeat(2999)
-  const after = '後'.repeat(239) + '𠮷'
+  const before = '𠮷' + '前'.repeat(2099)
+  const near = '𠮷' + '近'.repeat(899)
+  const after = '後'.repeat(799) + '𠮷'
   await send({
     paraText: '今だ。',
     focus: { start: 0, end: 1, text: '今' },
     storyContext: '古'.repeat(17000) + before,
+    precedingContext: '古'.repeat(700) + near,
     followingContext: after + '未読',
   })
   const message = calls[0][1].content
   assert.ok(message.includes(before))
+  assert.ok(message.includes(near))
   assert.ok(message.includes(after))
   assert.doesNotMatch(message, /古|未読/)
+})
+
+test('a selected image keeps neighboring speech separate from the selected crop', async t => {
+  const calls = capture(t)
+  const imageData = 'data:image/jpeg;base64,YWJj'
+  await send({ imageData, storyContext: '昨日。', precedingContext: 'すぐ前。', followingContext: 'すぐ後。' })
+  const [text, image] = calls[0][1].content
+  assert.match(text.text, /【遠い背景[^】]*】\n昨日。\n\n【直前[^】]*】\nすぐ前。\n\n【直後[^】]*】\nすぐ後。\n\n【説明対象/)
+  assert.equal(image.image_url.url, imageData)
+  await send({ imageData, storyContext: '過去のページ。', precedingContext: '', followingContext: '' })
+  assert.doesNotMatch(calls[1][1].content[0].text, /【直前|【直後/)
+})
+
+test('older installed clients still get local priority without duplicating their history', async t => {
+  const calls = capture(t)
+  await send({ paraText: '今。', focus: { start: 0, end: 1, text: '今' }, storyContext: '遠い。\n一。\n二。\n三。' })
+  const message = calls[0][1].content
+  assert.match(message, /【遠い背景[^】]*】\n遠い。\n\n【直前[^】]*】\n一。\n二。\n三。\n\n【説明対象/)
+  assert.doesNotMatch(message, /【直後/)
 })
 
 test('invalid offsets and contradictory or unrelated ruby never reach a model', async t => {
