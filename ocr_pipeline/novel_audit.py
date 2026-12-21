@@ -7,9 +7,10 @@ import unicodedata
 from PIL import Image
 
 from novel_layout import repair_layout
+from novel_examples import confirm_examples
 from novel_numbers import repair_numbers, repair_stops
 from novel_ruby import repair_ruby, confirm_ruby
-from novel_scan import inspect, paragraphs
+from novel_scan import inspect, paragraphs, _parts
 from novel_vision import compare, MODELS
 from ocr_glyphs import _ink, _score, _templates
 
@@ -68,7 +69,28 @@ def _print_match(image, event, font):
     return score < 36 and _score(ink, old) - score > 16
 
 
-def _apply(page, events):
+def _ends_with_mark(text):
+    return len(text) > 1 and text[-1] in "、。"
+
+
+def _split_mark(words, index, image):
+    """A short printed stop must not own half the taps on the preceding kana."""
+    word = words[index]
+    text, box = word["text"], word["bounding_box"]
+    if not _ends_with_mark(text):
+        return
+    parts = _parts(image, box, box["w"])
+    if len(parts) < 2:
+        return
+    mark = parts[-1]
+    height = mark["y"] - box["y"]
+    if (.16 < mark["h"] / box["w"] < .5
+            and .65 < height / ((len(text)-1) * box["w"]) < 1.5):
+        word.update(text=text[:-1], bounding_box=dict(box, h=height))
+        words.insert(index+1, dict(text=text[-1], bounding_box=mark))
+
+
+def _apply(page, events, image=None):
     """Commit from the end so earlier word positions and UTF-16 ranges stay valid."""
     touched = set()
     def position(e):
@@ -93,9 +115,16 @@ def _apply(page, events):
             continue
         if before:
             word["text"] = word["text"][:off] + after + word["text"][off+len(before):]
-            word["bounding_box"] = _bounds([word, event])
+            word["bounding_box"] = (event["bounding_box"] if event.get("kind") == "clipped_stop"
+                                    else _bounds([word, event]))
         else:
+            if "trim_previous_to" in event:
+                # The omitted punctuation was inside the preceding tap box.
+                b = words[wi-1]["bounding_box"]
+                b["h"] = event["trim_previous_to"] - b["y"]
             words.insert(wi, dict(text=after, bounding_box=event["bounding_box"]))
+        if image is not None and _ends_with_mark(after):
+            _split_mark(words, wi, image)
         for r in ruby:
             if r["start"] >= end:
                 r["start"] += _units(after) - _units(before)
@@ -175,6 +204,7 @@ def _eligible(event):
 
 def finish(pages, rows, directory, meter):
     """Batch small monochrome crops across pages, never send a whole page."""
+    confirm_examples(pages, rows, directory)
     pending, crops = [], []
     for row in rows:
         events = row.get("novel", {}).get("events", [])
@@ -204,7 +234,12 @@ def finish(pages, rows, directory, meter):
             continue
         events = row["novel"]["events"]
         page = pages[row["page"] - 1]
-        _apply(page, [e for e in events if "proof" in e and "target" in e])
+        verified = [e for e in events if "proof" in e and "target" in e]
+        image = None
+        if any(_ends_with_mark(e["after"]) for e in verified):
+            with Image.open(directory / f"page_{row['page']-1:04d}.jpg") as source:
+                image = source.convert("L")
+        _apply(page, verified, image)
         # Attaching a clipped reading removes a block. Do this last, when
         # there are no more edits addressed by block or paragraph index.
         for e in events:

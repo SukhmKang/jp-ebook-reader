@@ -10,10 +10,11 @@ import unicodedata
 from functools import lru_cache
 from statistics import median
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
 from manga_detector import save_json
-from ocr_glyphs import _letter_box
+from novel_examples import suggest_example
+from ocr_glyphs import _letter_box, _score
 
 
 def paragraphs(page):
@@ -122,11 +123,26 @@ def _missing(page, image):
             x, _, end, _ = part.getbbox()
             width, height = end - x, bottom - top
             x += left
-            if width < .18 * size or height < .2 * size:
+            if width < .18 * size or height < .12 * size:
                 continue
             box = dict(x=x, y=top, w=width, h=height)
+            # A horizontal running title can be closer to an omitted first
+            # character than the next word in the vertical column. Neither
+            # insert page numbers into prose nor append prose to the title.
+            margin = image.height * .04
+            if bottom < margin:
+                continue
             column = [t for t in words if .69 * size < t[3]["w"] < 1.35 * size
+                      and t[3]["y"] + t[3]["h"] >= margin
                       and abs(_center(t[3]) - _center(box)) < .48 * size]
+            # Emphasis dots to the right can widen every box but one. Require
+            # an aligned left edge and a body-size island between the two.
+            if len(column) == 1 and min(width, height) > .65 * size:
+                anchor = column[0][3]
+                if 0 <= top - anchor["y"] - anchor["h"] < .3 * size:
+                    column.extend(t for t in words if 1.35 * size <= t[3]["w"] < 1.6 * size
+                                  and abs(t[3]["x"]-anchor["x"]) < .15 * size
+                                  and 0 <= t[3]["y"] - bottom < .3 * size)
             if len(column) < 2:
                 continue
             if width > size * 1.25 or height > size * 4.5:
@@ -147,17 +163,44 @@ def _missing(page, image):
             if not candidates:
                 continue
             distance, bi, pi, wi = min(candidates)
+            # A tall tap box plus its padding can mask the top of a stop.
+            # Check the original ink; only the full ring below can qualify.
+            mark = part.crop((x-left, 0, end, height))
+            trim = {}
+            if (wi and .24 * size < width < .44 * size and .4 * width < height < .8 * width
+                    and distance <= .14 * size and top >= width):
+                prev = page["blocks"][bi]["paragraphs"][pi]["words"][wi-1]
+                a = prev["bounding_box"]
+                if (0 < a["y"]+a["h"]-(bottom-width) < .14 * size
+                        and abs(_center(a)-_center(box)) < .5 * size
+                        and .65 * size < bottom-width-a["y"] < 1.25 * size
+                        and re.fullmatch("[ぁ-ヺ㐀-鿿]", prev["text"])):
+                    mark = image.crop((x, bottom-width, x+width, bottom)).point(lambda v: 255 if v < 150 else 0)
+                    height, box = width, dict(box, y=bottom-width, h=width)
+                    trim["trim_previous_to"] = box["y"]
             # A small hollow ring in the upper right of the next cell is a
             # full stop. A dot by itself (emphasis, dust) doesn't qualify.
-            hollow = part.crop((x-left, 0, end, height)).resize((9, 9))
+            hollow = mark.resize((9, 9))
             if (.24 * size < min(width, height) and max(width, height) < .44 * size
                     and .8 < width / height < 1.25 and wi and distance <= 1.12 * size
                     and hollow.crop((3, 3, 6, 6)).getextrema()[1] < 85
                     and min(hollow.getpixel(pt) for pt in [(0, 4), (4, 0), (8, 4), (4, 8)]) > 70
                     and _center(box) > _center(column[0][3]) + size * .1):
-                yield dict(kind="missing_stop", action="review", bounding_box=box,
-                           target=[bi, pi, wi], before="", after="。")
-            elif width >= .35 * size and height >= .4 * size:
+                # Some exports contain the stop as a one-pixel sliver, a
+                # little below its actual ink. Restore the target in place.
+                nearby = page["blocks"][bi]["paragraphs"][pi]["words"]
+                existing = next((j for j in (wi, wi-1) if j < len(nearby)
+                                 and nearby[j]["text"] == "。"
+                                 and abs(_center(nearby[j]["bounding_box"]) - _center(box)) < .6 * size
+                                 and abs(nearby[j]["bounding_box"]["y"] - box["y"]) < .85 * size), None)
+                if existing is None:
+                    yield dict(kind="missing_stop", action="review", bounding_box=box,
+                               target=[bi, pi, wi], before="", after="。", **trim)
+                elif nearby[existing]["bounding_box"]["h"] < .16 * size and not trim:
+                    yield dict(kind="clipped_stop", action="review", bounding_box=box,
+                               target=[bi, pi, existing], offset=0, before="。", after="。",
+                               proof="printed_ring")
+            elif not trim and width >= .35 * size and height >= .4 * size:
                 # A narrow uncovered slice can be the rest of an existing
                 # glyph. Preserve it for review, don't double the character.
                 flags = {}
@@ -181,6 +224,161 @@ def _missing(page, image):
                 yield dict(kind="missing_text", action="review", bounding_box=box, ink_width=width,
                            first_width=glyph[2]-glyph[0], first_height=first[1]-first[0],
                            target=[bi, pi, wi], before="", cell=round(size), **flags)
+
+
+def gap_candidate(event):
+    """One body-size character, possibly followed by a short punctuation mark."""
+    if event["kind"] != "missing_text" or "reason" in event:
+        return False
+    box, size = event["bounding_box"], event["cell"]
+    return (.8 * size <= box["w"] <= 1.2 * size and box["h"] <= 1.5 * size
+            and .64 * size < event["first_height"] < 1.15 * size
+            and event["first_width"] > .34 * size)
+
+
+def _tile(image, box):
+    x, y, w, h = (box[k] for k in "xywh")
+    return ImageOps.invert(image.crop((x, y, x+w, y+h)))
+
+
+def _parts(image, box, size):
+    ink = _tile(image, box).point(lambda v: int(v > 105))
+    return [dict(box, y=box["y"]+top, h=bottom-top)
+            for top, bottom in _spans(ink.getprojection()[1], .08 * size)]
+
+
+def _same_print(page, image, box, size, char):
+    """Require two distinct examples printed at the same size on this very page."""
+    def sample(b):
+        ink = _tile(image, b)
+        bounds = ink.point(lambda v: int(v > 105)).getbbox()
+        if bounds:
+            return ink.crop(bounds)
+
+    def normalized(ink):
+        return ink.resize((24, 32), Image.Resampling.LANCZOS).filter(ImageFilter.GaussianBlur(.6))
+
+    glyph = sample(box)
+    if not glyph:
+        return False
+    template = normalized(glyph)
+    seen = [box]
+    for para in paragraphs(page):
+        for word in para["words"]:
+            for i, c in enumerate(word["text"]):
+                if c != char:
+                    continue
+                ref = _letter_box(word, i)
+                if not ref or not .75 * size < ref["w"] < 1.25 * size:
+                    continue
+                if any(abs(_center(ref)-_center(b)) < .65 * size
+                       and abs(ref["y"]-b["y"]) < .65 * size for b in seen):
+                    continue
+                ink = sample(ref)
+                if (ink and all(.86 < a / b < 1.16 for a, b in zip(ink.size, glyph.size))
+                        and _score(template, [normalized(ink)]) < 15):
+                    seen.append(ref)
+                    if len(seen) >= 3:
+                        return True
+    return False
+
+
+def _mark(page, image, parts, size, token, target):
+    """A detached small mark at the upper right of the next vertical cell."""
+    body, mark = parts
+    text, score, (x, y, w, h) = token
+    if (text not in ("、", "。") or score < 80 or abs(x+w/2-_center(mark)) > .55 * size
+            or abs(y+h/2-mark["y"]) > 1.75 * size or not .16 * size < mark["h"] < .42 * size
+            or not .78 * size < mark["y"]-body["y"] < 1.25 * size):
+        return
+    left, _, right, _ = _tile(image, mark).point(lambda v: int(v > 105)).getbbox()
+    if ((left+right-mark["w"]) / 2 > .12 * size and .12 * size < right-left < .42 * size
+            and _same_print(page, image, mark, size, text)):
+        return dict(kind="missing_punctuation", action="review", before="", after=text,
+                    bounding_box=mark, target=target, proof="page_print_and_second_ocr")
+
+
+def _absorbed_mark(page, image, size, box, previous, punctuation):
+    """OCR can include a comma in the previous character's box but omit its text."""
+    for bi, block in enumerate(page["blocks"]):
+        for pi, para in enumerate(block["paragraphs"]):
+            for wi, word in enumerate(para["words"]):
+                b = word["bounding_box"]
+                if (len(word["text"]) != 1 or word["text"] != previous[0] or previous[1] < 80
+                        or not 1.2 * size < b["h"] < 1.75 * size
+                        or abs(_center(box)-_center(b)) > .25 * size
+                        or not .45 * size < box["y"]-b["y"]-b["h"] < .95 * size):
+                    continue
+                parts = _parts(image, b, size)
+                if len(parts) == 2 and parts[0]["h"] > .64 * size:
+                    event = _mark(page, image, parts, size, punctuation, [bi, pi, wi+1])
+                    if event:
+                        event["trim_previous_to"] = parts[1]["y"]
+                        return event
+
+
+def _recover_gap(page, image, event, tokens):
+    size = event["cell"]
+    bi, pi, wi = event["target"]
+    words = page["blocks"][bi]["paragraphs"][pi]["words"]
+    prev = words[wi-1] if wi else None
+    prior = _letter_box(prev, len(prev["text"])-1) if prev else None
+    gap = event["bounding_box"]
+    if prior and abs(_center(prior)-_center(gap)) < .35 * size:
+        # _missing masks a small safety margin around tap boxes. Reclaim
+        # clipped ink up to (never inside) the preceding character's box.
+        top = prior["y"] + prior["h"]
+        pad = gap["y"] - top
+        if 0 < pad < .14 * size:
+            gap = dict(gap, y=top, h=gap["h"]+pad)
+    parts = _parts(image, gap, size)
+    if len(parts) not in (1, 2) or not event["first_height"] <= parts[0]["h"] < 1.15 * size:
+        return [event]
+    box = parts[0]
+    for i, (text, score, (x, y, w, h)) in enumerate(tokens):
+        if len(text) == 2:
+            # Tesseract sometimes reads the missing kana as part of the
+            # previous word. Both halves must line up with their own cells.
+            if (score < 85 or not prior or prev["text"][-1] != text[0]
+                    or not size < h < 2.5 * size or abs(x+w/2-_center(prior)) > .4 * size
+                    or abs(y+h/4-prior["y"]-prior["h"]/2) > .5 * size):
+                continue
+            text, y, h = text[1], y+h/2, h/2
+        # The vertical OCR can displace boxes by a cell after merging a comma
+        # into the preceding glyph. Only accept this with the complete sequence.
+        dy = abs(y+h/2-box["y"]-box["h"]/2)
+        if (not re.fullmatch("[ぁ-ゖァ-ヺ]", text) or abs(x+w/2-_center(box)) > .4 * size
+                or dy > 1.2 * size or score < (40 if len(parts) == 2 else 80)
+                or not _same_print(page, image, box, size, text)):
+            continue
+        extra = []
+        if len(parts) == 2:
+            if i+1 == len(tokens):
+                continue
+            mark = _mark(page, image, parts, size, tokens[i+1], event["target"])
+            if not mark:
+                continue
+            extra.append(mark)
+        if i >= 2 and tokens[i-1][0] in ("、", "。"):
+            mark = _absorbed_mark(page, image, size, box, tokens[i-2], tokens[i-1])
+            if mark:
+                extra.append(mark)
+        if dy > .5 * size and not any("trim_previous_to" in e for e in extra):
+            continue
+        return [dict(event, after=text, proof="page_print_and_second_ocr", bounding_box=box,
+                     confidence=score), *extra]
+    return [event]
+
+
+def recover_gaps(page, image, events, tokens):
+    """Leave uncertain gaps intact for the independent visual review."""
+    result = []
+    for event in events:
+        items = _recover_gap(page, image, event, tokens) if gap_candidate(event) else [event]
+        for item in items:
+            suggest_example(page, item, tokens)
+        result.extend(items)
+    return result
 
 
 def _normal(text):
@@ -264,7 +462,7 @@ def inspect(page, image, directory, symbols):
     stats = {"direction": "vertical" if vertical else "horizontal"}
     findings = list(_disagreements(page, tokens, symbols, stats))
     if vertical:
-        findings.extend(_missing(page, image))
+        findings.extend(recover_gaps(page, image, _missing(page, image), tokens))
     if not stats["characters"] and sum(sc > 80 for _, sc, _ in tokens) > 3:
         findings.append(dict(kind="possibly_missing_page", action="review"))
     return stats, findings

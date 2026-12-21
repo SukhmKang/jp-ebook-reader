@@ -129,8 +129,52 @@ def _join(right, left):
     right["bounding_box"] = _bounds([w["bounding_box"] for w in right["words"]])
 
 
-def _fragments(blocks, width, height, events):
+def _at_margin(para, pos, x, top, bottom, at_end, grid):
+    """Check both sides of a broken wrap, or a paragraph's outer edge."""
+    width, step, first, last = grid
+    words = para["words"]
+    if at_end:
+        if abs(bottom - last) > .55 * width:
+            return False
+        if pos == len(words):
+            return True
+        other = words[pos]["bounding_box"]
+        return (abs(x - _center(other) - step) < .25 * width
+                and abs(other["y"] - first) < .45 * width)
+    if pos == 0:
+        # Allow the one-character indent at the start of a paragraph.
+        return -.45 * width < top - first < 1.35 * width
+    other = words[pos - 1]["bounding_box"]
+    return (abs(top - first) < .45 * width
+            and abs(_center(other) - x - step) < .25 * width
+            and abs(other["y"] + other["h"] - last) < .55 * width)
+
+
+def _shift_readings(para, pos, part):
+    """Shift later readings by UTF-16 offsets, never split annotated text."""
+    start = sum(len(w["text"].encode("utf-16-le")) // 2 for w in para["words"][:pos])
+    if any(r["start"] < start < r["end"] for r in para["ruby"]):
+        return False
+    shift = len(part["text"].encode("utf-16-le")) // 2
+    for r in para["ruby"]:
+        if r["start"] >= start:
+            r["start"] += shift
+            r["end"] += shift
+    return True
+
+
+def _column_center(word, width):
+    # A recovered vertical punctuation mark has a tight ink box at the
+    # upper right of its cell. Use the cell center to locate its column.
+    box = word["bounding_box"]
+    if word["text"] in ("。", "、") and box["w"] < .5 * width:
+        return box["x"] + box["w"] - width / 2
+    return _center(box)
+
+
+def _fragments(blocks, grid, height, events):
     """Recover a short, detached end or start of one column in a larger block."""
+    width = grid[0]
     for block in list(blocks):
         if len(block["paragraphs"]) != 1:
             continue
@@ -139,29 +183,41 @@ def _fragments(blocks, width, height, events):
             continue
         boxes = _boxes(block)
         x = median(_center(a) for a in boxes)
-        if (not .7 * width < median(a["w"] for a in boxes) < 1.3 * width
+        # Detached single characters (e.g. 日) can have a narrower ink box
+        # than the full-width column. Still exclude half-size ruby and titles.
+        size = median(a["w"] for a in boxes)
+        top, bottom = boxes[0]["y"], boxes[-1]["y"] + boxes[-1]["h"]
+        if (not .53 * width < size < 1.35 * width
+                or size < .6 * width and bottom - top < .85 * width * len(part["text"])
+                or bottom - top < .5 * width or bottom < .04 * height
                 or any(abs(_center(a) - x) > .4 * width for a in boxes)
                 or any(not -.15 * width < b["y"] - a["y"] - a["h"] < width
                        for a, b in zip(boxes, boxes[1:]))):
             continue
-        # One host must own the rest of this column. Only move a fragment
-        # whose current position demonstrably reverses right-to-left flow.
+        # A running title or page number above the grid isn't a second owner.
         hosts = [(i, other) for i, other in enumerate(blocks) if other is not block
-                 and any(abs(_center(a) - x) < .35 * width for a in _boxes(other))]
+                 and any(abs(_center(a) - x) < .35 * width and a["y"] + a["h"] > .04 * height
+                         for a in _boxes(other))]
         if len(hosts) != 1:
             continue
         i, host = hosts[0]
         j = next(k for k, b in enumerate(blocks) if b is block)
-        if abs(i - j) != 1 or len(_boxes(host)) < 12 or not _body(host, width, height):
+        if len(_boxes(host)) < 12 or not _body(host, width, height):
             continue
-        if not any((_center(a) - x) * (i - j) > width for a in _boxes(host)):
+        # The OCR can put an orphan many blocks away. Require proof of
+        # reversed right-to-left flow, including intervening prose columns.
+        direction = 1 if i > j else -1
+        if not any((_center(a) - x) * direction > width
+                   for k in range(j + direction, i + direction, direction)
+                   if _body(blocks[k], width, height) for a in _boxes(blocks[k])):
             continue
         column = [(p, k, w["bounding_box"]) for p in host["paragraphs"]
-                  for k, w in enumerate(p["words"]) if abs(_center(w["bounding_box"]) - x) < .35 * width]
-        # Require a clean edge, no competing ink, and at most a character
-        # of whitespace (punctuation can have a very small bounding box).
-        top, bottom = boxes[0]["y"], boxes[-1]["y"] + boxes[-1]["h"]
-        if top >= max(a["y"] + a["h"] for _, _, a in column):
+                  for k, w in enumerate(p["words"]) if abs(_column_center(w, width) - x) < .35 * width]
+        if not column:
+            continue
+        # Require a clean edge, no competing ink, and tight spacing.
+        at_end = top >= max(a["y"] + a["h"] for _, _, a in column)
+        if at_end:
             para, pos, a = column[-1]
             gap = top - a["y"] - a["h"]
             pos += 1
@@ -170,7 +226,23 @@ def _fragments(blocks, width, height, events):
             gap = a["y"] - bottom
         else:
             continue
-        if gap >= width or para.get("ruby") or abs(_center(a) - x) > .25 * width:
+        if abs(_column_center(para["words"][pos - int(at_end)], width) - x) > .25 * width:
+            continue
+        wrap = 0 < pos < len(para["words"])
+        if gap >= width:
+            # Allow the typographic space after a question or before a
+            # quotation only across an otherwise uninterrupted line wrap.
+            before = para["words"][pos - 1]["text"] if at_end else part["text"]
+            after = part["text"] if at_end else para["words"][pos]["text"]
+            spaced = before[-1] in "?!？！" or before[-1] == "、" and after[0] in _OPENING
+            if gap >= 1.5 * width or not wrap or not spaced:
+                continue
+        # Require the page's measured margins and column pitch for more
+        # distant or unusually sized fragments. Do not guess in mid-column.
+        if abs(i - j) != 1 or not .7 * width < size < 1.3 * width or gap >= width or para.get("ruby"):
+            if len(column) < 8 or not _at_margin(para, pos, x, top, bottom, at_end, grid):
+                continue
+        if para.get("ruby") and (not wrap or not _shift_readings(para, pos, part)):
             continue
         para["words"][pos:pos] = part["words"]
         para["text"] = "".join(w["text"] for w in para["words"])
@@ -181,7 +253,12 @@ def _fragments(blocks, width, height, events):
         events.append({"kind": "column_fragment", "action": "fixed", "bounding_box": _bounds(boxes)})
 
 
-def repair_layout(page: dict) -> list[dict]:
+def repair_fragments(page: dict) -> list[dict]:
+    """Repair detached words on existing exports without reflowing paragraphs."""
+    return repair_layout(page, fragments_only=True)
+
+
+def repair_layout(page: dict, *, fragments_only=False) -> list[dict]:
     """Reorder separate vertical blocks and restore uninterrupted prose."""
     blocks = page.get("blocks", [])
     if not blocks or any(b.get("manga") for b in blocks):
@@ -193,7 +270,11 @@ def repair_layout(page: dict) -> list[dict]:
     width, _, top, bottom = grid
     can_join = top < .15 * height and bottom > .85 * height
     events, output = [], []
-    _fragments(blocks, width, height, events)
+    _fragments(blocks, grid, height, events)
+    if fragments_only:
+        if events:
+            page["full_text"] = "\n".join(q["text"] for b in blocks for q in b["paragraphs"])
+        return events
     touched = set()
     for body, group in groupby(blocks, key=lambda block: _body(block, width, height)):
         if not body:

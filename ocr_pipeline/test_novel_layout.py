@@ -2,7 +2,7 @@ import unittest
 from copy import deepcopy
 
 from book_store import validate_page
-from novel_layout import repair_layout
+from novel_layout import repair_fragments, repair_layout
 
 
 def column(x, *, text="本" * 17 + "。", y=20):
@@ -114,3 +114,91 @@ class NovelLayoutTests(unittest.TestCase):
             {"base": "本", "text": "ほん", "start": 0, "end": 1,
              "confidence": .98, "bounding_box": {"x": 166, "y": 20, "w": 9, "h": 19}}]
         self.unchanged(page(right, block(column(145, y=340, text="る。"))))
+
+    def test_detached_narrow_word_several_blocks_after_wrap(self):
+        # A detached 日 is only ~70% as wide as the column. The OCR left
+        # 君、 and 曜 in the *same* paragraph, on consecutive columns.
+        header = block(column(180, text="1", y=1))
+        header["paragraphs"][0]["words"][0]["bounding_box"]["h"] = 8
+        para = column(180, text="𠮷" + "本" * 14 + "君、")
+        para["words"][-1]["bounding_box"]["h"] = 4
+        following = column(145, text="曜の夜。")
+        para["words"].extend(following["words"])
+        para["text"] += following["text"]
+        para["ruby"] = [{"base": "曜", "text": "よう", "start": 18, "end": 19,
+                         "confidence": .99, "bounding_box": {"x": 166, "y": 20, "w": 9, "h": 19}}]
+        fragment = column(183, text="日", y=360)
+        word = fragment["words"][0]
+        word["bounding_box"].update(w=14, h=18)
+        doc = page(header, block(para), block(column(110)), block(column(75)), block(fragment))
+        self.assertEqual([e["kind"] for e in repair_layout(doc)], ["column_fragment"])
+        self.assertIs(doc["blocks"][0], header)
+        self.assertIs(para["words"][17], word)
+        self.assertIn("君、日曜の夜", doc["full_text"])
+        self.assertEqual(para["ruby"][0]["start"], 19)
+        self.assertEqual(para["bounding_box"], {"x": 145, "y": 20, "w": 55, "h": 358})
+        validate_page(doc, 0)
+        self.unchanged(doc)
+
+    def test_displaced_indented_start_after_missing_text_is_restored(self):
+        fragment = column(110, text="今、", y=40)
+        fragment["words"][-1]["bounding_box"]["h"] = 7
+        body = column(110, text="もっとも" + "本" * 10 + "。", y=80)
+        right, middle = block(column(180)), block(column(145))
+        doc = page(block(fragment), right, middle, block(body), block(column(75)))
+        self.assertEqual([e["kind"] for e in repair_fragments(doc)], ["column_fragment"])
+        self.assertEqual(doc["blocks"][:2], [right, middle])
+        self.assertTrue(body["text"].startswith("今、もっとも"))
+        validate_page(doc, 0)
+        self.unchanged(doc)
+
+    def test_recovered_stop_at_right_edge_of_cell_precedes_detached_word(self):
+        para = column(180, text="本" * 16 + "。")
+        para["words"][-1]["bounding_box"].update(x=194, w=6, h=6)
+        following = column(145, text="女はここにいた。")
+        para["words"].extend(following["words"])
+        para["text"] += following["text"]
+        doc = page(block(para), block(column(180, y=360, text="彼")), block(column(110)))
+        self.assertEqual([e["kind"] for e in repair_layout(doc)], ["column_fragment"])
+        self.assertIn("。彼女", doc["full_text"])
+        validate_page(doc, 0)
+        self.unchanged(doc)
+
+    def test_wrap_at_question_spacing_but_not_at_unexplained_gaps(self):
+        for previous in ("?", "字"):
+            para = column(180, text="本" * 15 + previous)
+            para["words"][-1]["bounding_box"]["h"] = 16
+            following = column(145, text="聞いた。")
+            para["words"].extend(following["words"])
+            para["text"] += following["text"]
+            doc = page(block(para), block(column(110)), block(column(75)),
+                       block(column(180, y=360, text="と")))
+            if previous == "字":
+                self.assertEqual(repair_fragments(doc), [])
+            else:
+                self.assertEqual([e["kind"] for e in repair_layout(doc)], ["column_fragment"])
+                self.assertIn("?と聞いた。", para["text"])
+                validate_page(doc, 0)
+                self.unchanged(doc)
+
+    def test_distant_fragment_needs_clean_unambiguous_wrap(self):
+        for reason in ("overlap", "margin", "pitch", "owner", "ruby", "manga"):
+            with self.subTest(reason=reason):
+                para = column(180, text="本" * (15 if reason == "margin" else 17))
+                following = column(110 if reason == "pitch" else 145, text="曜" + "本" * 16 + "。")
+                para["words"].extend(following["words"])
+                para["text"] += following["text"]
+                if reason == "ruby":
+                    para["ruby"] = [{"base": "本曜", "text": "ほんよう", "start": 16, "end": 18,
+                                     "confidence": .99, "bounding_box": {"x": 201, "y": 340, "w": 9, "h": 38}}]
+                host = block(para)
+                if reason == "manga":
+                    host["manga"] = True
+                rest = [block(column(x)) for x in (110, 75, 40) if reason != "pitch" or x != 110]
+                if reason == "owner":
+                    rest.append(block(column(180, y=360, text="月")))
+                y = {"overlap": 355, "margin": 320}.get(reason, 360)
+                doc = page(host, *rest, block(column(180, y=y, text="日")))
+                before = deepcopy(doc)
+                self.assertEqual(repair_fragments(doc), [])
+                self.assertEqual(doc, before)
