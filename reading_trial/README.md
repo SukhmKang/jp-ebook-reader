@@ -10,6 +10,8 @@ The panel shows **Would add**, **All words**, sync state, **Pause**, and **Expor
 
 Seven distinct local dates with a qualifying dictionary match containing kanji count as reading days. Skipped lookups such as brief glances count towards the days too. The entire seventh day is included. Logging stops after that day. Keep the app installed and reopen it online if a sync is pending. Stopping capture preserves the log for review. Device data and private server data remain until removed.
 
+The iPad and computer pair separately. Each has its own seven reading days, frozen Anki profile, exclusions and log. They use the same frequency list. Pairing starts capture only on that installation and cannot recover earlier lookups. Pairing for access to books is separate.
+
 ## How the trial works
 
 - Only the final matched term in a popup counts. The reader records the dictionary spelling, reading, selected form, short starred gloss if available, book ID, page, time and behavioral signals. It excludes kana-only matches, unmatched input, PDF content, surrounding passages, typed questions and model responses.
@@ -30,6 +32,10 @@ ssh "$READER_VPS" 'python3 -B /opt/reader-trial/server.py export' > "$audit_dir/
 node reading_trial/report.mjs < "$audit_dir/source.json" > "$audit_dir/baseline.json"
 python3 -B reading_trial/anki_profile.py > "$audit_dir/current.json"
 node reading_trial/report.mjs "$audit_dir/current.json" < "$audit_dir/source.json" > "$audit_dir/rechecked.json"
+# When the computer slot is configured, audit it separately.
+ssh "$READER_VPS" 'python3 -B /opt/reader-trial/server.py export --device computer' > "$audit_dir/computer.json"
+node reading_trial/report.mjs < "$audit_dir/computer.json" > "$audit_dir/computer-baseline.json"
+node reading_trial/report.mjs "$audit_dir/current.json" < "$audit_dir/computer.json" > "$audit_dir/computer-rechecked.json"
 ```
 
 Check pairing, number of reading days and recency before drawing conclusions. The first report reproduces the reader. The second is a counterfactual replay against the latest locally available reviews. Compare accepted candidates, manual exclusions, frequent repeats, near misses, weak signals and kanji unlocked during the week. Ask the reader to judge uncertain examples. Keep card creation disabled pending an explicit request.
@@ -45,3 +51,14 @@ venv/bin/python -B app/test/offline_smoke.py
 venv/bin/python -B app/test/trial_smoke.py
 (cd app && npm run build)
 ```
+
+## Optional computer slot
+
+Pair the iPad first. Back up the original `trial.sqlite3` using SQLite's backup API and leave its files and credentials intact. Install a fresh read-only Anki snapshot as `/etc/reader-trial/computer-profile.json` and a distinct random 16-digit code as `/etc/reader-trial/computer-code.txt`, both root-only (0600). Install `reader-trial-computer.conf` as `/etc/systemd/system/reader-trial.service.d/50-computer.conf`. For enrollment only, add the following temporary drop-in at `/run/systemd/system/reader-trial.service.d/90-enroll.conf`.
+
+```ini
+[Service]
+LoadCredential=computer-code.txt:/etc/reader-trial/computer-code.txt
+```
+
+Run `systemctl daemon-reload` and `systemctl restart reader-trial`. Pair online in the computer's usual reader. Verify **Logging** there and a start time in the computer export. Remove the temporary drop-in and computer code, reload and restart again. Keep the profile drop-in and `trial-computer.sqlite3` for future syncs and pairing retries by that installation. Verify both exports. A third device cannot claim either slot.

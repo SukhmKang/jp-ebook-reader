@@ -25,6 +25,8 @@ CODE = "0123456789012345"
 PAIR = {"action": "pair", "code": CODE}
 PROFILE = {"asOf": 1700000000123, "kanji": ["読"], "known": []}
 RANKS = {"読む": 40}
+COMPUTER_PAIR = {"action": "pair", "code": "990123456789"}
+COMPUTER_PROFILE = {"asOf": 1700000000456, "kanji": ["読", "書"], "known": ["書く"]}
 
 
 def lookup():
@@ -81,8 +83,13 @@ class ServerTests(unittest.TestCase):
     def sync(self, *rows, **kwargs):
         return self.request({"action": "sync", "rows": rows}, **kwargs)
 
-    def exported(self):
-        return json.loads(subprocess.check_output([sys.executable, "-B", server.__file__, "export"]))
+    def exported(self, *args):
+        return json.loads(subprocess.check_output([sys.executable, "-B", server.__file__, "export", *args]))
+
+    def enable_computer(self):
+        (self.root / "computer-profile.json").write_text(json.dumps(COMPUTER_PROFILE), encoding="utf-8")
+        (self.root / "computer-code.txt").write_text(COMPUTER_PAIR["code"] + "\n", encoding="ascii")
+        self.trial.initialize()
 
     def test_private_endpoint(self):
         self.request(method="OPTIONS", token=None, status=204)
@@ -118,6 +125,95 @@ class ServerTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=2) as pool:
             replies = list(pool.map(lambda t: self.trial.post(t, PAIR)[0], tokens))
         self.assertCountEqual(replies, [200, 403])
+
+    def test_computer_is_opt_in_and_requires_an_already_paired_primary(self):
+        self.assertFalse((self.root / "trial-computer.sqlite3").exists())
+        self.enable_computer()
+        computer = str(uuid4())
+        self.request(COMPUTER_PAIR, token=computer, status=403)
+        self.sync(lookup(), token=computer, status=403)
+        primary = self.request()
+        self.assertEqual(primary["profile"], PROFILE)
+        self.request(PAIR, token=computer, status=403)
+        # Misconfiguring a duplicate code cannot reactivate the original one.
+        code = self.root / "computer-code.txt"
+        code.write_text(CODE, encoding="ascii")
+        self.request(PAIR, token=computer, status=403)
+        code.write_text(COMPUTER_PAIR["code"], encoding="ascii")
+        # A retry with an already bound token cannot consume the other slot.
+        self.assertEqual(self.request(COMPUTER_PAIR), primary)
+        second = self.request(COMPUTER_PAIR, token=computer)
+        self.assertEqual(second["profile"], COMPUTER_PROFILE)
+        self.assertEqual(second["ranks"], RANKS)
+        self.assertIsInstance(second["startedAt"], int)
+        self.request(COMPUTER_PAIR, token=str(uuid4()), status=403)
+        self.sync(lookup(), token=str(uuid4()), status=403)
+
+    def test_computer_restart_preserves_both_logs_and_independent_revisions(self):
+        primary = self.request()
+        row = lookup()
+        exclude = {"id": "exclude:読む|よむ", "value": True, "rev": 1}
+        self.sync(row, exclude)
+        self.enable_computer()
+        token = str(uuid4())
+        second = self.request(COMPUTER_PAIR, token=token)
+        (self.root / "computer-code.txt").unlink()
+        self.trial.initialize()
+        self.assertEqual(self.request(COMPUTER_PAIR, token=token), second)
+        self.assertEqual(self.request(), primary)
+        # Conflicting IDs and revisions on one client must never edit the other's data.
+        reset = {**exclude, "value": False, "rev": 2}
+        withdrawn = {**row, "rev": 3, "value": None}
+        self.sync(row, exclude, token=token)
+        self.sync(withdrawn, reset, token=token)
+        self.sync(row, exclude, token=token)
+        new = lookup()
+        self.sync(new, token=token)
+        self.sync(lookup(), {"id": "broken"}, token=token, status=400)
+        self.assertEqual(self.exported(), {**primary, "rows": [row, exclude]})
+        self.assertEqual(self.exported("--device", "computer"), {**second, "rows": [withdrawn, reset, new]})
+        self.assertNotIn(token.encode(), (self.root / "trial-computer.sqlite3").read_bytes())
+
+    def test_computer_pairing_race_has_one_winner(self):
+        primary = self.request()
+        self.enable_computer()
+        tokens = [str(uuid4()), str(uuid4())]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            replies = list(pool.map(lambda t: self.trial.post(t, COMPUTER_PAIR)[0], tokens))
+        self.assertCountEqual(replies, [200, 403])
+        self.sync(lookup(), token=tokens[replies.index(403)], status=403)
+        self.sync(lookup(), token=tokens[replies.index(200)])
+        self.assertEqual(self.exported(), {**primary, "rows": []})
+
+    def test_computer_requires_credentials_without_disabling_ipad(self):
+        primary = self.request()
+        self.enable_computer()
+        code = self.root / "computer-code.txt"
+        code.unlink()
+        token = str(uuid4())
+        self.request(COMPUTER_PAIR, token=token, status=403)
+        code.write_text(COMPUTER_PAIR["code"], encoding="ascii")
+        self.request(COMPUTER_PAIR, token=token)
+        (self.root / "computer-profile.json").unlink()
+        self.trial.initialize()
+        self.sync(lookup(), token=token, status=403)
+        self.assertEqual(self.request(), primary)
+
+    def test_computer_bad_baseline_and_throttle_leave_primary_usable(self):
+        primary = self.request()
+        self.enable_computer()
+        (self.root / "computer-profile.json").write_text("{}", encoding="utf-8")
+        self.request(COMPUTER_PAIR, token=str(uuid4()), status=503)
+        (self.root / "computer-profile.json").write_text(json.dumps(COMPUTER_PROFILE), encoding="utf-8")
+        for _ in range(5):
+            self.request({"action": "pair", "code": "7" * 12}, token=str(uuid4()), status=403)
+        self.trial.initialize()
+        self.request(COMPUTER_PAIR, token=str(uuid4()), status=429)
+        row = lookup()
+        self.sync(row)
+        self.assertEqual(self.exported(), {**primary, "rows": [row]})
+        with patch.object(server.time, "time_ns", return_value=server.time.time_ns() + 61_000_000_000):
+            self.request(COMPUTER_PAIR, token=str(uuid4()))
 
     def test_failed_setup_and_throttle(self):
         (self.root / "ranks.json").write_text("{}", encoding="utf-8")

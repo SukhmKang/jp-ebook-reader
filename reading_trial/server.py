@@ -1,4 +1,4 @@
-"""Private, single-device reading trial. Serve behind Caddy or export via SSH."""
+"""Private reading trials. Serve behind Caddy or export one device via SSH."""
 
 import argparse
 from contextlib import closing
@@ -57,9 +57,16 @@ def validate(row):
 
 
 class Trial:
-    def __init__(self):
+    def __init__(self, device="ipad"):
+        require(device in ("ipad", "computer"))
         self.config = Path(os.environ.get("CONFIG_DIR", "/etc/reader-trial"))
-        self.path = Path(os.environ.get("DATA_DIR", "/var/lib/reader-trial")) / "trial.sqlite3"
+        data = Path(os.environ.get("DATA_DIR", "/var/lib/reader-trial"))
+        self.path = data / ("trial.sqlite3" if device == "ipad" else "trial-computer.sqlite3")
+        prefix = "" if device == "ipad" else "computer-"
+        self.profile = self.config / (prefix + "profile.json")
+        self.code = self.config / (prefix + "code.txt")
+        self.primary = device == "ipad"
+        self.secondary = None
 
     def initialize(self):
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -74,9 +81,15 @@ class Trial:
                     id TEXT PRIMARY KEY, rev INTEGER NOT NULL, value TEXT NOT NULL
                 );
             """)
+        # Keep the original database, binding, and frozen Anki baseline intact.
+        # Identical lookup IDs or exclusions on two devices must never collide.
+        self.secondary = None
+        if self.primary and (self.config / "computer-profile.json").is_file():
+            self.secondary = Trial("computer")
+            self.secondary.initialize()
 
     def baseline(self, started):
-        profile = json.loads((self.config / "profile.json").read_text(encoding="utf-8"))
+        profile = json.loads(self.profile.read_text(encoding="utf-8"))
         ranks = json.loads((self.config / "ranks.json").read_text(encoding="utf-8"))
         require(isinstance(profile, dict) and profile.keys() == {"kanji", "known", "asOf"})
         require(integer(profile["asOf"]) and profile["kanji"])
@@ -107,6 +120,14 @@ class Trial:
             require(isinstance(obj["rows"], list) and len(obj["rows"]) <= 60)
 
         digest = sha256(token.encode("ascii")).digest()
+        result = self._post(digest, obj, pair)
+        # Only a different token on an already-bound iPad can reach slot two.
+        # A bad code or throttled pairing must never fall through.
+        if result is None and self.secondary is not None:
+            result = self.secondary._post(digest, obj, pair)
+        return result if result is not None else (403, {})
+
+    def _post(self, digest, obj, pair):
         with closing(sqlite3.connect(self.path)) as db, db:
             # Serialize pairing attempts and acknowledge sync only after commit.
             db.execute("BEGIN IMMEDIATE")
@@ -120,14 +141,20 @@ class Trial:
                     misses = 0
                 if misses >= 5:
                     return 429, {}
-                code = (self.config / "code.txt").read_text(encoding="ascii").strip()
+                if not self.code.is_file():
+                    return 403, {}
+                code = self.code.read_text(encoding="ascii").strip()
+                if not self.primary:
+                    original = self.config / "code.txt"
+                    if original.is_file() and compare_digest(code, original.read_text(encoding="ascii").strip()):
+                        return 403, {}
                 if not compare_digest(code, obj["code"]):
                     db.execute("UPDATE device SET misses=?, last_miss=?", (misses + 1, now))
                     return 403, {}
                 db.execute("UPDATE device SET digest=?, started=?, misses=0", (digest, now))
                 started = now
             elif not compare_digest(bound, digest):
-                return 403, {}
+                return None
 
             if pair:
                 # A lost response can be retried by the original device only.
@@ -207,10 +234,16 @@ def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", nargs="?", choices=("serve", "export"), default="serve")
-    trial = Trial()
-    if parser.parse_args().mode == "export":
+    parser.add_argument("--device", choices=("ipad", "computer"), default="ipad",
+                        help="Select the private log for export (default: ipad)")
+    args = parser.parse_args()
+    if args.mode == "export":
+        trial = Trial(args.device)
         sys.stdout.buffer.write(encode(trial.export()).encode("utf-8") + b"\n")
         return
+    if args.device != "ipad":
+        parser.error("--device is only for exports")
+    trial = Trial()
     trial.initialize()
     with ThreadingHTTPServer(("127.0.0.1", 18130), Handler) as server:
         server.trial = trial
