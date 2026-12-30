@@ -36,7 +36,7 @@ function KnownWord({ wordKey }) {
   if (known == null) return null
   return (
     <PenButton onPress={toggle} disabled={saving} aria-pressed={known}
-      title={known ? 'Undo exclusion from reading suggestions' : 'Exclude from reading suggestions'}
+      title={known ? 'Undo Reading deck exclusion' : 'Exclude from future Reading deck cards'}
       className="shrink-0 px-1 text-xs text-[var(--paper-dim)] aria-pressed:text-[#e49979]">
       {failed ? 'Retry' : known ? '✓ 知ってる' : '知ってる'}
     </PenButton>

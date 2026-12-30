@@ -1,29 +1,63 @@
-# Reading vocabulary trial
+# Reading deck
 
-This is a log-only trial. It never creates decks or notes, changes reviews, or requests Anki sync. It makes no model calls. No device starts recording until paired.
+The iPad and computer collect lookups for a standalone Anki deck named **Reading**. They keep their existing paired installations and offline logs. The reader's old seven-day cutoff no longer applies. Only the Mac writes to Anki.
 
 ## Using the reader
 
-On the intended device, open **Library → Anki trial**, enter the single-use pairing code while online, then choose **Start trial**. Use the same installed reader for the whole trial. The code binds one device. The app keeps the device token in a separate IndexedDB database named `reader-trial`. A lost pairing response can be retried on that device.
+- Open **Library → Anki · Reading deck**. An installation that already shows **Logging** needs no new code. For a new slot, pair once online. Pairing for access to books is separate.
+- Read normally, even offline. A hidden popup checkpoints its selection and stops the visible timer. Corrections and withdrawals replace earlier revisions. Pending records retry on reconnect, foreground, startup and every minute while online. Reopen the same installation online after reading offline.
+- **Lookups synced** means the private server received this device's log. Open the panel to inspect recent words, export this device's log or pause new capture on this device. Pause preserves existing and pending records.
+- Tap **知ってる** to exclude a word from future cards. A synced exclusion on either device wins. Undo it on the original device to release pending lookups. Manage existing cards in Anki. The importer never edits or deletes them.
+- While logged in on the Mac, keep Anki Desktop open with the usual profile. The worker runs at login and every five minutes. It waits for the newest lookup of a word to be at least five minutes old, skips active reviews, and retries when Anki and the network are available. Normal Anki sync brings the deck to other devices.
+- Each word gets one recognition card using the existing **Simple Model**, tagged `reader::auto`. The back shows kana, a contextual meaning, a highlighted example, the book and the reader page number.
 
-The panel shows **Would add**, **All words**, sync state, **Pause**, and **Export log**. The offline JSON report contains the reasons and lookup evidence, excluding credentials and the underlying Anki lists. Tap **知ってる** in the dictionary or trial panel to exclude a word, or undo it in the panel.
+## Selection rules
 
-Seven distinct local dates with a qualifying dictionary match containing kanji count as reading days. Skipped lookups such as brief glances count towards the days too. The entire seventh day is included. Logging stops after that day. Keep the app installed and reopen it online if a sync is pending. Stopping capture preserves the log for review. Device data and private server data remain until removed.
+1. Use the final dictionary match. Ignore taps under one second, manual edits, names and taps used for やさしく説明. A separate dictionary lookup or explicitly expanding the dictionary definitions still counts. Longer duration earns no extra credit.
+2. Require kanji in both the printed selection and the dictionary form. Check every kanji in both against rated answers to single-character cards in **Genki ALL KANJI COMBINED**. Check the current Mac collection, including unstudied and suspended vocabulary, previous imports, known spelling variants and exclusions. A new lookup can qualify after the missing kanji have been studied.
+3. Require a unique match on the indicated page of the private OCR. Retry a missing book after six hours. Use [Jiten](https://jiten.moe/frequency-dictionaries) Novel or Manga ranks by spelling and reading. The top 2,000 require three distinct local reading dates. Ranks 2,001–5,000 and unranked words require two. Lower-frequency ranked words need one. Same-day repeats across devices count once.
+4. Give Jev at most two short excerpts, dictionary choices and summary evidence. Require the same decision at 0.80 or better in both choice orders and, for multiple meanings, the same [JMdict](https://www.edrdg.org/jmdict/j_jmdict.html) sense at 0.60 or better. These are model scores. A suggested correction must be a dictionary expression covering the actual tap and pass the checks again. The worker can hold uncertain words until another lookup.
+5. Recheck for changed lookup evidence before writing. Use AnkiConnect on loopback to add cards only to **Reading**, then check the new note IDs in the collection. A private ledger remembers processed revisions and added words across retries.
 
-The iPad and computer pair separately. Each has its own seven reading days, frozen Anki profile, exclusions and log. They use the same frequency list. Pairing starts capture only on that installation and cannot recover earlier lookups. Pairing for access to books is separate.
+The first batch came from the previously reviewed trial shortlist. The automatic rules above apply to subsequent lookups. The two device logs keep the original dictionary spelling, reading, selected form, short starred gloss, book identifier, page, time and interaction flags. They exclude passages, questions and answers. The Mac reads private book JSON from R2 and sends up to 120 characters per excerpt to Jev via OpenRouter. It omits account details, book IDs, page numbers and timestamps from the model request. The worker keeps a separate local $1 monthly budget in UTC. It caches successful votes and reserves the maximum request cost for uncertain failures.
 
-## How the trial works
+## Mac operations
 
-- Only the final matched term in a popup counts. The reader records the dictionary spelling, reading, selected form, short starred gloss if available, book ID, page, time and behavioral signals. It excludes kana-only matches, unmatched input, PDF content, surrounding passages, typed questions and model responses.
-- A hidden popup checkpoints the selection and stops the visible timer. Correcting or withdrawing the same event updates its revision. The server ignores duplicate or older revisions. Pending records retry on reconnect, foreground, opening the reader and periodically while online.
-- A single-character card in the Genki kanji deck needs at least one rated answer. A vocabulary example never qualifies its component kanji. Every kanji in both the printed form and dictionary form must pass. Likely names and known words are excluded.
-- The frozen Anki baseline treats vocabulary as known for a mature review card with an interval of at least 21 days, two or more Good/Easy responses and a most recent Good/Easy response. Suspended vocabulary is excluded from that baseline. Exact spelling matches can include homographs.
-- Under one second is ignored. A visible duration of at least three seconds qualifies, as does at least one second with scrolling, expanding a definition or requesting an explanation. Count distinct days per spelling and reading. Require three deliberate days for ranks 1–2,000, two through 5,000 and one otherwise.
-- Ranks come from kanji-containing Sudachi lemmas in the local KanjiFlow Tatoeba examples, restricted to course characters. An unranked term may simply be absent. Inspect common unranked false positives during the audit. See [Tatoeba](https://tatoeba.org/) and the credits in `frequency.py`.
+Run from the repository root. The per-user launch agent calls this checkout's Python environment and Node. Keep the checkout in place. The worker needs the local AnkiConnect add-on, the configured Anki profile, noninteractive SSH to the existing VPS with a verified host key, and the R2 and OpenRouter credentials already used by the OCR tools. The agent does not copy secrets into its property list. Never commit the logs, book cache, credentials, private word index or ledger.
 
-## Audit from the Mac
+```sh
+state="$HOME/Library/Application Support/JP Reader/Reading"
+label=com.sknitterinstance.reader-anki
+domain="gui/$(id -u)"
+cat "$state/status.json"
+launchctl print "$domain/$label"
+# Trigger the installed job once.
+launchctl kickstart "$domain/$label"
+# Stop automatic imports until login, then optionally resume immediately.
+launchctl bootout "$domain/$label"
+launchctl bootstrap "$domain" "$HOME/Library/LaunchAgents/$label.plist"
+```
 
-Work at the repository root. Keep all files private. Use the paired iPad's synced data on the existing VPS, or Export log on the device if the VPS is unavailable. The web API cannot read history. The SSH export includes the original private baseline. Set READER_VPS to the existing SSH target for api.sknitterinstance.com.
+Keep `ledger.sqlite3` when updating the code. If the worker cannot run, `status.json` contains a timestamp and an error category without private inputs. The worker reads both exports in stable iPad, computer order. The public web API cannot retrieve history.
+
+### Initial setup or recovery
+
+The install is one-time. For a new installation, prepare a private directory, a compatible English JMdict JSON file and Jiten Novel and Manga CSVs (media types 4 and 9). The reviewed CSV needs Word, Reading, Pick, Pick reading, Page(s) and Study meaning. Its baseline is a private JSONL file containing the two SSH exports at review time, one per line in iPad, computer order. Only reviewed revisions are acknowledged on initialization. Restore the existing ledger from backup for an already-seeded installation.
+
+```sh
+umask 077
+state="$HOME/Library/Application Support/JP Reader/Reading"
+mkdir -p "$state"
+venv/bin/python -B reading_trial/lexicon.py "$state/lexicon.sqlite3" "$dictionary" "$novel_csv" "$manga_csv"
+venv/bin/python -B reading_trial/auto_deck.py --seed "$decisions" --book "$book" --baseline "$baseline" --apply
+venv/bin/python -B reading_trial/install_mac.py
+```
+
+Omit `--apply` to preview selection without writing Anki notes or advancing processed revisions. A preview of new words can still use Jev and update the private vote cache and budget.
+
+## Historical trial replay
+
+The earlier seven-day report uses the old duration, frozen profile and Tatoeba rules. Use it only to reproduce the experiment. To inspect exports over SSH, set READER_VPS to the existing SSH target for api.sknitterinstance.com and keep the results private.
 
 ```sh
 umask 077
@@ -38,18 +72,16 @@ node reading_trial/report.mjs < "$audit_dir/computer.json" > "$audit_dir/compute
 node reading_trial/report.mjs "$audit_dir/current.json" < "$audit_dir/computer.json" > "$audit_dir/computer-rechecked.json"
 ```
 
-Check pairing, number of reading days and recency before drawing conclusions. The first report reproduces the reader. The second is a counterfactual replay against the latest locally available reviews. Compare accepted candidates, manual exclusions, frequent repeats, near misses, weak signals and kanji unlocked during the week. Ask the reader to judge uncertain examples. Keep card creation disabled pending an explicit request.
-
-## Deployment and checks
+## Private log service and checks
 
 Use Python 3.12 on the VPS, a loopback service and an exact Caddy route. Install `server.py` in `/opt/reader-trial/`, the systemd service under `/etc/systemd/system/` and import `reader-trial.caddy` before the API site's fallback. Keep the other reader routes intact. Create `/etc/reader-trial` as root with mode 0700. Put the outputs of `anki_profile.py` and `frequency.py` in `profile.json` and `ranks.json` and an independently generated random 12–16 digit code in `code.txt`, all mode 0600. The service uses systemd credentials and a private state directory. Validate Caddy and systemd before reloading. Never put credentials or generated data in the public frontend or Git. Test using isolated synthetic credentials and state to preserve the user's pairing slot.
 
 ```sh
 venv/bin/python -B -m unittest discover -s reading_trial -p 'test_*.py'
+node --test reading_trial/passages.test.mjs
 (cd app && npm test && npm run lint && npm run build)
 venv/bin/python -B app/test/offline_smoke.py
 venv/bin/python -B app/test/trial_smoke.py
-(cd app && npm run build)
 ```
 
 ## Optional computer slot

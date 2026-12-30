@@ -1,11 +1,12 @@
 import { openDB } from 'idb'
-import { trialReport } from './trialReport.js'
+import { lookupLog } from './lookupLog.js'
 
 const URL = (import.meta.env?.VITE_READER_API_URL ||
   (import.meta.env?.DEV ? 'http://localhost:18130/reader' : 'https://api.sknitterinstance.com/reader')
 ).replace(/\/+$/, '') + '/api/trial'
 
-// Separate storage keeps book imports and pre-existing offline databases untouched.
+// Keep the original name, version, token and row revisions so paired readers
+// can continue past the old seven-day limit, even on their first offline launch.
 let opening
 function database() {
   opening ??= openDB('reader-trial', 1, {
@@ -21,9 +22,9 @@ function database() {
 
 const progress = new EventTarget()
 function changed() { progress.dispatchEvent(new Event('change')) }
-export function watchTrial(fn) {
-  progress.addEventListener('change', fn)
-  return () => progress.removeEventListener('change', fn)
+export function watchTrial(fn, type = 'change') {
+  progress.addEventListener(type, fn)
+  return () => progress.removeEventListener(type, fn)
 }
 
 async function post(token, body) {
@@ -37,7 +38,7 @@ async function post(token, body) {
     })
     if (response.status === 403) throw new Error('Check the code. It pairs one device only.')
     if (response.status === 429) throw new Error('Try again in a minute.')
-    if (!response.ok) throw new Error('The trial server is unavailable.')
+    if (!response.ok) throw new Error('The lookup server is unavailable.')
     return await response.json()
   } finally {
     clearTimeout(timeout)
@@ -53,7 +54,7 @@ export async function pairTrial(code) {
   await tx.done
   const { profile, ranks, startedAt } = await post(token, { action: 'pair', code: code.replace(/\s/g, '') })
   if (!Array.isArray(profile?.kanji) || !Array.isArray(profile.known) || !ranks || !startedAt) {
-    throw new Error('Could not load the trial settings.')
+    throw new Error('Could not load the Reading deck settings.')
   }
   const setup = db.transaction('config', 'readwrite')
   await setup.store.put({ profile, ranks }, 'baseline')
@@ -64,20 +65,10 @@ export async function pairTrial(code) {
   changed()
 }
 
-function today() {
-  const now = new Date()
-  const pad = n => String(n).padStart(2, '0')
-  return [now.getFullYear(), pad(now.getMonth() + 1), pad(now.getDate())].join('-')
-}
-
-function finished(trial, day = today()) {
-  return trial.days.length >= 7 && !trial.days.includes(day)
-}
-
 export async function isExcluded(key) {
   const db = await database()
   const trial = await db.get('config', 'trial')
-  if (!trial || trial.paused || finished(trial)) return null
+  if (!trial || trial.paused) return null
   return (await db.get('rows', 'exclude:' + key))?.value === true
 }
 
@@ -96,26 +87,13 @@ async function writeRow(id, value) {
   const config = tx.objectStore('config')
   const rows = tx.objectStore('rows')
   const trial = await config.get('trial')
-  if (!trial) return false
+  if (!trial || (trial.paused && value?.day)) return false
   const previous = await rows.get(id)
   if (value === null && !previous) return false
-  // When an interrupted lookup is corrected to kana (or moved to a new
-  // date), its checkpoint might be the only observation on that day.
-  const priorDay = previous?.value?.day
-  if (priorDay && priorDay !== value?.day) {
-    const others = await rows.getAll()
-    if (!others.some(row => row.id !== id && row.value?.day === priorDay)) {
-      trial.days = trial.days.filter(day => day !== priorDay)
-    }
-  }
-  if (value?.day) {
-    if (trial.paused || finished(trial, value.day)) return false
-    if (!trial.days.includes(value.day)) trial.days.push(value.day)
-  }
-  if (priorDay !== value?.day) await config.put(trial, 'trial')
   await rows.put({ id, value, rev: (previous?.rev ?? 0) + 1, dirty: 1 })
   await tx.done
   changed()
+  progress.dispatchEvent(new Event('rows'))
   syncTrial()
   return true
 }
@@ -133,7 +111,7 @@ async function drain() {
     if (!batch.length) return
     const rows = batch.map(({ id, rev, value }) => ({ id, rev, value }))
     const result = await post(token, { action: 'sync', rows })
-    if (result.ok !== true) throw new Error('Trial sync unconfirmed')
+    if (result.ok !== true) throw new Error('Lookup sync unconfirmed')
     const tx = db.transaction('rows', 'readwrite')
     for (const row of batch) {
       // A selection, visibility checkpoint or veto may change during the request.
@@ -176,11 +154,15 @@ export async function readTrial() {
   const db = await database()
   const trial = await db.get('config', 'trial')
   if (!trial) return null
-  const baseline = await db.get('config', 'baseline')
-  const rows = await db.getAll('rows')
   return {
-    ...trial, finished: finished(trial),
-    pending: rows.filter(row => row.dirty).length,
-    report: trialReport({ ...baseline, rows }),
+    paused: trial.paused,
+    pending: await db.countFromIndex('rows', 'dirty', 1),
   }
+}
+
+// Only read history on demand. The library and sync acknowledgements should
+// never replay years of lookups with an obsolete Anki profile.
+export async function readLookupLog() {
+  const db = await database()
+  return lookupLog(await db.getAll('rows'))
 }

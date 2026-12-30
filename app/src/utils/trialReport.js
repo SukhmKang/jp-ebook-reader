@@ -1,5 +1,5 @@
-// One implementation for the offline trial and the later replay on the Mac.
-// Keep rejected observations too, so changing a rule doesn't need another week.
+// Historical seven-day trial replay for reading_trial/report.mjs only.
+// The reader logs observations. The Mac selects cards with current Anki data.
 const glyphs = text => [...text.normalize('NFKC')].filter(c => /[\p{Unified_Ideograph}〇]/u.test(c))
 
 function intent(event) {

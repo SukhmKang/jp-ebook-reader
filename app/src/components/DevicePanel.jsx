@@ -45,7 +45,7 @@ export default function DevicePanel({ inputRef }) {
   async function submit(e) {
     e.preventDefault()
     if (busy || !online) return
-    if (paired && !confirm('Revoke online reader access on this device? Saved books and Anki trial data will stay here. You will need a new code to pair again.')) return
+    if (paired && !confirm('Revoke online reader access on this device? Saved books and Reading deck settings will stay here. You will need a new code to pair again.')) return
     setBusy(true)
     setError('')
     try {
@@ -70,7 +70,7 @@ export default function DevicePanel({ inputRef }) {
           </button>
           {expanded && (
             <div className="flex max-w-2xl flex-wrap items-center gap-x-4 gap-y-2 py-2">
-              <p>Revoking access keeps saved books and the Anki trial on this device.</p>
+              <p>Revoking access keeps saved books. The Reading deck has separate pairing and pause controls.</p>
               <button className="py-2 text-[#e49979] underline disabled:opacity-50"
                 onClick={submit} disabled={busy || !online}>
                 {busy ? 'Revoking…' : 'Revoke this device'}

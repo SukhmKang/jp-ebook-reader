@@ -66,7 +66,7 @@ def filters(db):
                 reviewed.add(front)
                 continue
             front = VOCAB_LABEL.sub("", front)
-        elif not ((deck == VOCAB_DECK and field == "Question")
+        elif not ((deck in (VOCAB_DECK, "Reading") and field == "Question")
                   or (deck in ("Gaming", "Yomitan") and field == "Kanji")
                   or field in ("Word", "Expression", "Headword", "単語", "見出し語")):
             continue
@@ -85,7 +85,8 @@ def file_version(path):
     return stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def snapshot(path):
+def read_collection(path, visitor):
+    """Run a read-only query against one consistent snapshot of the pinned collection."""
     path = Path(path).expanduser().resolve(strict=True)
     uri = path.as_uri() + "?mode=ro"
     wal = Path(str(path) + "-wal")
@@ -102,13 +103,22 @@ def snapshot(path):
         if journal.exists():
             raise ValueError("Anki has a pending journal. Retry later.")
     with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as db:
+        # Anki declares names with this collation. Some SQLite builds need it
+        # even when joining fields by numeric ID and never comparing names.
+        db.create_collation("unicase", lambda a, b: (a.casefold() > b.casefold()) -
+                            (a.casefold() < b.casefold()))
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA temp_store=MEMORY")
         db.execute("BEGIN")
-        kanji, known = filters(db)
+        result = visitor(db)
     if offline and (file_version(path) != offline or journal.exists()
                     or (wal.exists() and wal.stat().st_size)):
         raise ValueError("Anki changed during the read. Retry later.")
+    return result
+
+
+def snapshot(path):
+    kanji, known = read_collection(path, filters)
     return {"asOf": time.time_ns() // 1_000_000, "kanji": kanji, "known": known}
 
 
